@@ -3,6 +3,7 @@
 #include "nemo/index/bplus_tree_internal.hpp"
 #include "nemo/index/bplus_tree_iterator.hpp"
 #include "nemo/index/index_comparator.hpp"
+#include <algorithm>
 #include <cstring>
 
 namespace nemo::index {
@@ -69,6 +70,78 @@ Result<void> BPlusTree::insert(const IndexKey& key, storage::RecordID record_id)
     if (!leaf_id_res) return leaf_id_res.error();
     
     return insert_into_leaf(leaf_id_res.value(), key, record_id);
+}
+
+Result<void> BPlusTree::insert_batch(std::vector<std::pair<IndexKey, storage::RecordID>> entries) {
+    if (entries.empty()) return {};
+    if (entries.size() == 1) {
+        return insert(entries[0].first, entries[0].second);
+    }
+
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& a, const auto& b) {
+                  return IndexComparator::compare(a.first, b.first) < 0;
+              });
+
+    PageID cached_leaf_id{};
+    bool has_upper_bound = false;
+    std::vector<std::byte> upper_bound_bytes;
+
+    auto update_leaf_bound = [&](PageID leaf_id) {
+        has_upper_bound = false;
+        upper_bound_bytes.clear();
+        auto h = m_buffer_pool->fetch_page(leaf_id);
+        if (!h) return;
+        BPlusTreeLeaf leaf(std::move(h.value()));
+        const PageID next_id = leaf.next_page_id();
+        if (!next_id.is_valid()) return;
+        auto nh = m_buffer_pool->fetch_page(next_id);
+        if (!nh) return;
+        BPlusTreeLeaf next_leaf(std::move(nh.value()));
+        if (next_leaf.key_count() > 0) {
+            auto kb = next_leaf.key_bytes_at(0);
+            upper_bound_bytes.assign(kb.begin(), kb.end());
+            has_upper_bound = true;
+        }
+    };
+
+    for (const auto& [key, rid] : entries) {
+        if (is_empty()) {
+            start_new_tree(key, rid);
+            cached_leaf_id = m_metadata.root_page_id;
+            has_upper_bound = false;
+            continue;
+        }
+
+        bool need_find = !cached_leaf_id.is_valid();
+        if (!need_find && has_upper_bound) {
+            auto kb = key.serialize();
+            const std::size_t min_len = std::min(kb.size(), upper_bound_bytes.size());
+            int cmp = 0;
+            for (std::size_t j = 0; j < min_len; ++j) {
+                if (kb[j] < upper_bound_bytes[j]) { cmp = -1; break; }
+                if (kb[j] > upper_bound_bytes[j]) { cmp = 1; break; }
+            }
+            if (cmp == 0) {
+                if (kb.size() < upper_bound_bytes.size()) cmp = -1;
+                else if (kb.size() > upper_bound_bytes.size()) cmp = 1;
+            }
+            if (cmp >= 0) need_find = true;
+        }
+
+        if (need_find) {
+            auto leaf_res = find_leaf(key);
+            if (!leaf_res) return leaf_res.error();
+            cached_leaf_id = leaf_res.value();
+            update_leaf_bound(cached_leaf_id);
+        }
+
+        auto ins_res = insert_into_leaf(cached_leaf_id, key, rid);
+        if (!ins_res) return ins_res.error();
+        // Refresh cached bound only if leaf might have split into a new right sibling
+        update_leaf_bound(cached_leaf_id);
+    }
+    return {};
 }
 
 Result<void> BPlusTree::insert_into_leaf(PageID leaf_id, const IndexKey& key, storage::RecordID record_id) {

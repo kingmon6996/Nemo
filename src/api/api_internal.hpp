@@ -17,11 +17,13 @@
 #include "nemo/storage/buffer_pool.hpp"
 #include "nemo/storage/disk_manager.hpp"
 #include "nemo/storage/record_id.hpp"
+#include "nemo/storage/tuple_layout.hpp"
 #include <memory>
 #include <vector>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <list>
 #include <shared_mutex>
 #include <mutex>
 #include <fstream>
@@ -29,6 +31,7 @@
 #include <span>
 #include <filesystem>
 #include <atomic>
+#include <functional>
 #include <map>        // Phase 6: ordered map for in-memory B+ Tree index
 #include <charconv>
 #include <optional>
@@ -42,19 +45,54 @@ struct TableData;
 
 namespace state_storage {
 nemo::Result<void> persist_pages(SharedDatabaseState& state);
+nemo::Result<void> persist_metadata_only(SharedDatabaseState& state);
 nemo::Result<void> load_pages(SharedDatabaseState& state);
+nemo::Result<void> replay_committed_wal(SharedDatabaseState& state,
+                                        const std::string& wal_dir,
+                                        std::uint64_t after_lsn);
 nemo::Result<void> refresh_table_rows(SharedDatabaseState& state, TableData& table);
 nemo::Result<std::optional<std::vector<types::Value>>> read_page_row(
     SharedDatabaseState& state, TableData& table, std::size_t row_index,
     std::int64_t expected_id);
+nemo::Result<std::vector<std::byte>> serialize_table_row_fast(
+    TableData& table, const std::vector<types::Value>& values);
 nemo::Result<storage::RecordID> insert_page_row(
     SharedDatabaseState& state, TableData& table,
     const std::vector<types::Value>& row);
+nemo::Result<storage::RecordID> insert_serialized_page_row(
+    SharedDatabaseState& state, TableData& table,
+    const std::vector<std::byte>& encoded_bytes);
+nemo::Result<storage::RecordID> insert_serialized_page_row_span(
+    SharedDatabaseState& state, TableData& table,
+    std::span<const std::byte> encoded_bytes);
+nemo::Result<void> insert_serialized_page_batch(
+    SharedDatabaseState& state, TableData& table,
+    const std::vector<std::vector<std::byte>>& encoded_batch,
+    std::vector<storage::RecordID>& out_record_ids);
+nemo::Result<void> insert_serialized_page_batch_packed(
+    SharedDatabaseState& state, TableData& table,
+    std::span<const std::byte> packed_bytes,
+    std::span<const std::pair<std::uint32_t, std::uint32_t>> slices,
+    std::vector<storage::RecordID>& out_record_ids,
+    std::vector<PageID>* out_full_pages = nullptr);
 nemo::Result<void> update_page_row(
     SharedDatabaseState& state, TableData& table, std::size_t row_index,
     const std::vector<types::Value>& row);
 nemo::Result<void> erase_page_row(
     SharedDatabaseState& state, TableData& table, std::size_t row_index);
+nemo::Result<std::optional<std::vector<types::Value>>> fetch_paged_row(
+    SharedDatabaseState& state, const TableData& table, std::size_t row_index);
+nemo::Result<void> scan_paged_rows(
+    SharedDatabaseState& state, const TableData& table,
+    std::size_t max_rows,
+    const std::function<bool(std::size_t row_index, const std::vector<types::Value>& row)>& callback);
+nemo::Result<void> scan_paged_raw(
+    SharedDatabaseState& state, const TableData& table,
+    const std::function<bool(PageID page_id, std::uint32_t slot_id, std::size_t row_index, std::span<const std::byte> bytes)>& callback);
+nemo::Result<std::size_t> mutate_paged_raw(
+    SharedDatabaseState& state, TableData& table,
+    const std::function<int(PageID page_id, std::uint32_t slot_id, std::size_t row_index, std::span<std::byte> bytes, bool& dirty_out)>& callback);
+// Callback returns: 0 = skip, 1 = updated in-place (dirty_out=true), 2 = delete slot in-place, -1 = stop scan.
 }
 
 class RowImpl {
@@ -135,15 +173,25 @@ struct Sequence {
 };
 
 struct TableData {
+    static constexpr std::size_t ROW_CACHE_CAP = 65536;
+
     mutable std::shared_mutex mutex;  // readers: shared_lock; writers: unique_lock
     std::mutex write_mutex;           // Phase 5: serializes concurrent writers across connections
     std::string name;
+    std::string lower_name;
     std::vector<ColumnMetadata> columns;
     std::unordered_map<std::string, std::size_t> column_indices;
     std::vector<std::vector<types::Value>> sample_rows;
     PageID storage_root_page{};
+    PageID storage_tail_page{};
+    std::vector<PageID> page_ids;
     std::vector<storage::RecordID> storage_record_ids;
-    bool page_cache_current{false};
+    bool page_cache_current{true};
+    bool paged_only{false};
+    std::atomic<std::uint64_t> schema_version{1};
+    std::shared_ptr<storage::TupleLayout> cached_layout;
+    std::vector<types::TypeID> cached_col_types;
+    std::uint64_t cached_layout_version{0};
     // Phase 5: row visibility flags, parallel to sample_rows.
     // Bit 0 (0x01) = committed (visible to readers).
     // Bit 1 (0x02) = deleted   (soft-delete, invisible to readers).
@@ -157,17 +205,43 @@ struct TableData {
     std::size_t autoincrement_col_idx{static_cast<std::size_t>(-1)};
     std::string autoincrement_seq_name{""};
 
+    void ensure_layout() {
+        const auto ver = schema_version.load(std::memory_order_acquire);
+        if (cached_layout && cached_layout_version == ver &&
+            cached_col_types.size() == columns.size()) {
+            return;
+        }
+        auto layout = std::make_shared<storage::TupleLayout>();
+        cached_col_types.clear();
+        cached_col_types.reserve(columns.size());
+        for (const auto& col : columns) {
+            const auto t = static_cast<types::TypeID>(col.type);
+            cached_col_types.push_back(t);
+            layout->add_column(t);
+        }
+        cached_layout = std::move(layout);
+        cached_layout_version = ver;
+    }
+
+    void transition_to_paged_only_if_needed() {
+        if (!paged_only && total_rows > ROW_CACHE_CAP && storage_root_page.is_valid()) {
+            paged_only = true;
+            std::vector<std::vector<types::Value>>().swap(sample_rows);
+            // Note: keep row_flags only if uncommitted rows exist, or clear when all committed
+        }
+    }
+
     std::size_t get_col_idx(const std::string& col_name) const {
-        std::string lower_name;
-        lower_name.reserve(col_name.size());
-        for (char c : col_name) lower_name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        auto it = column_indices.find(lower_name);
+        std::string col_lower;
+        col_lower.reserve(col_name.size());
+        for (char c : col_name) col_lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        auto it = column_indices.find(col_lower);
         if (it != column_indices.end()) return it->second;
         for (std::size_t i = 0; i < columns.size(); ++i) {
             std::string c_lower;
             c_lower.reserve(columns[i].name.size());
             for (char c : columns[i].name) c_lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-            if (c_lower == lower_name) return i;
+            if (c_lower == col_lower) return i;
         }
         return static_cast<std::size_t>(-1);
     }
@@ -308,6 +382,21 @@ struct InMemoryIndex {
     void on_insert(const types::Value& key, std::size_t row_idx) {
         std::unique_lock<std::shared_mutex> lk(mutex);
         entries[key].push_back(row_idx);
+    }
+
+    // Batched insert: acquires index mutex once and inserts sorted keys.
+    void on_insert_batch(std::vector<std::pair<types::Value, std::size_t>>& batch) {
+        if (batch.empty()) return;
+        std::sort(batch.begin(), batch.end(),
+                  [](const auto& a, const auto& b) {
+                      return ValueLess{}(a.first, b.first);
+                  });
+        std::unique_lock<std::shared_mutex> lk(mutex);
+        auto hint = entries.end();
+        for (const auto& [k, ridx] : batch) {
+            hint = entries.emplace_hint(hint, k, std::vector<std::size_t>{});
+            hint->second.push_back(ridx);
+        }
     }
 
     // Called by DELETE / ROLLBACK soft-delete
@@ -544,6 +633,39 @@ public:
         }
     }
 
+    // Phase 6: batched index notification — one mutex lock per index per chunk
+    void index_on_insert_batch(const std::string& tbl_lower,
+                               const TableData& tbl,
+                               std::size_t start_idx,
+                               std::size_t count) noexcept {
+        if (indexes.empty() || count == 0) return;
+        for (auto& [name, idx] : indexes) {
+            if (idx->table_name != tbl_lower) continue;
+            std::vector<std::pair<types::Value, std::size_t>> batch;
+            batch.reserve(count);
+            for (std::size_t k = 0; k < count; ++k) {
+                const std::size_t ri = start_idx + k;
+                if (ri < tbl.sample_rows.size() && idx->col_idx < tbl.sample_rows[ri].size()) {
+                    batch.emplace_back(tbl.sample_rows[ri][idx->col_idx], ri);
+                }
+            }
+            idx->on_insert_batch(batch);
+        }
+    }
+
+    // Phase 6: check whether any index covers any of the modified columns
+    bool table_has_index_on_any(const std::string& tbl_lower,
+                                std::span<const std::size_t> modified_cols) const noexcept {
+        if (indexes.empty()) return false;
+        for (const auto& [name, idx] : indexes) {
+            if (idx->table_name != tbl_lower) continue;
+            for (std::size_t c : modified_cols) {
+                if (idx->col_idx == c) return true;
+            }
+        }
+        return false;
+    }
+
     // Phase 6: notify all indexes on a table that a row was deleted
     void index_on_delete(const std::string& tbl_lower, std::size_t row_idx,
                          const std::vector<types::Value>& row) noexcept {
@@ -563,6 +685,10 @@ public:
 
     // Phase 5: intra-process open connection count (advisory, not a lock)
     std::atomic<int> connection_count{0};
+
+    // Incremental persistence / WAL tracking
+    std::atomic<bool> metadata_dirty{false};
+    std::atomic<std::uint64_t> last_persisted_lsn{0};
 
     transaction::TransactionID alloc_txn_id() noexcept {
         return next_txn_id.fetch_add(1, std::memory_order_relaxed);
@@ -631,6 +757,10 @@ public:
         return state_storage::persist_pages(*this);
     }
 
+    nemo::Result<void> persist_metadata() {
+        return state_storage::persist_metadata_only(*this);
+    }
+
     nemo::Result<void> load_page_state() {
         return state_storage::load_pages(*this);
     }
@@ -683,6 +813,8 @@ public:
                 ifs.read(t_name.data(), t_len);
                 auto tbl = std::make_shared<TableData>();
                 tbl->name = t_name;
+                tbl->lower_name.reserve(t_name.size());
+                for (char ch : t_name) tbl->lower_name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
                 std::uint64_t total_r = 0;
                 ifs.read(reinterpret_cast<char*>(&total_r), sizeof(total_r));
                 if (!ifs || static_cast<std::uint64_t>(total_r) > 100000000) return false;
@@ -796,6 +928,8 @@ public:
         if (it != tables.end()) return it->second;
         auto tbl = std::make_shared<TableData>();
         tbl->name = name;
+        tbl->lower_name.reserve(name.size());
+        for (char c : name) tbl->lower_name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
         tables[name] = tbl;
         return tbl;
     }
@@ -865,12 +999,75 @@ public:
     struct SavepointSnapshot {
         std::string name;
         std::unordered_map<std::string, SavepointTableSnapshot> table_states;
+        std::size_t pending_wal_count{0};
     };
+
+    struct PendingWalMutation {
+        wal::LogRecordType type{wal::LogRecordType::Invalid};
+        std::vector<std::uint8_t> payload;
+    };
+
+    struct CompiledInsertPlan {
+        std::string sql;
+        std::shared_ptr<TableData> table{nullptr};
+        std::string table_lower;
+        std::uint64_t table_schema_version{0};
+        std::shared_ptr<Sequence> auto_seq{nullptr};
+        std::vector<std::size_t> param_col_indices;
+        bool has_col_list{false};
+        bool auto_prepend_id{false};
+        bool valid{false};
+    };
+
+    static constexpr std::size_t MAX_COMPILED_PLANS = 64;
+    std::list<CompiledInsertPlan> compiled_insert_lru;
+    std::unordered_map<std::string, std::list<CompiledInsertPlan>::iterator> compiled_insert_index;
+
+    const CompiledInsertPlan* find_compiled_insert_plan(std::string_view sql) {
+        auto it = compiled_insert_index.find(std::string(sql));
+        if (it == compiled_insert_index.end()) return nullptr;
+        const auto& plan = *(it->second);
+        if (!plan.valid || !plan.table ||
+            plan.table->schema_version.load(std::memory_order_acquire) != plan.table_schema_version) {
+            compiled_insert_lru.erase(it->second);
+            compiled_insert_index.erase(it);
+            return nullptr;
+        }
+        if (it->second != compiled_insert_lru.begin()) {
+            compiled_insert_lru.splice(compiled_insert_lru.begin(), compiled_insert_lru, it->second);
+        }
+        return &(*it->second);
+    }
+
+    const CompiledInsertPlan* store_compiled_insert_plan(CompiledInsertPlan plan) {
+        auto existing = compiled_insert_index.find(plan.sql);
+        if (existing != compiled_insert_index.end()) {
+            compiled_insert_lru.erase(existing->second);
+            compiled_insert_index.erase(existing);
+        }
+        while (compiled_insert_lru.size() >= MAX_COMPILED_PLANS) {
+            auto& back = compiled_insert_lru.back();
+            compiled_insert_index.erase(back.sql);
+            compiled_insert_lru.pop_back();
+        }
+        compiled_insert_lru.push_front(std::move(plan));
+        auto it = compiled_insert_lru.begin();
+        compiled_insert_index.emplace(it->sql, it);
+        return &(*it);
+    }
+
+    void invalidate_compiled_plans() {
+        compiled_insert_index.clear();
+        compiled_insert_lru.clear();
+    }
 
     std::shared_ptr<runtime::ConnectionLease> lease;
     std::shared_ptr<runtime::WorkerPool> worker_pool;
     std::shared_ptr<SharedDatabaseState> shared_state;
     bool in_transaction{false};
+    bool explicit_transaction{false};
+    bool has_complex_dml{false};
+    bool txn_begin_deferred{false};
     transaction::TransactionID transaction_id{0};
     std::uint64_t transaction_last_lsn{0};
     std::vector<SavepointSnapshot> savepoints;
@@ -878,13 +1075,26 @@ public:
     std::shared_ptr<TableData> cached_insert_table{nullptr};
     // Cached sequence pointer for autoincrement inserts (avoids repeated db_mutex lookups)
     std::shared_ptr<Sequence> cached_insert_seq{nullptr};
+    // Reusable scratch buffers for single-row INSERTs (avoids per-row heap allocs)
+    std::vector<types::Value> scratch_row;
+    std::vector<std::byte> scratch_encoded_row;
+    // Cached last append page per explicit transaction
+    TableData* txn_cached_append_table{nullptr};
+    PageID txn_cached_append_page_id{};
     // Per-connection SELECT table cache for concurrent workloads
     std::unordered_map<std::string, std::shared_ptr<TableData>> select_table_cache;
 
-    // Phase 5: track pending (uncommitted) rows per table so commit()/rollback()
-    // can stamp visibility flags without iterating all tables.
-    // Key = table pointer, Value = row index of first pending row in this txn.
+    // Phase 5: track pending (uncommitted) rows per table lazily on first write
+    // so commit()/rollback() can stamp visibility flags without touching db_mutex.
     std::unordered_map<TableData*, std::size_t> pending_row_starts;
+    std::vector<std::shared_ptr<TableData>> pending_tables;
+    std::vector<PendingWalMutation> pending_wal_mutations;
+
+    void track_pending_table(const std::shared_ptr<TableData>& tbl, std::size_t start_idx) {
+        if (pending_row_starts.emplace(tbl.get(), start_idx).second) {
+            pending_tables.push_back(tbl);
+        }
+    }
 
     // Fast-path template for repeated single-row inserts (e.g. bulk one-by-one loops)
     struct InsertTemplate {
@@ -1035,7 +1245,7 @@ nemo::Result<Connection> create_connection(
     std::shared_ptr<SharedDatabaseState> shared_state = nullptr
 );
 
-PreparedStatement create_prepared_statement(std::string sql);
+PreparedStatement create_prepared_statement(std::string sql, Connection* connection = nullptr);
 
 } // namespace nemo::api
 

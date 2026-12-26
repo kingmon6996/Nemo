@@ -103,9 +103,8 @@ def main():
             print(f"    -> Remaining jobs in queue: {conn.count('job_queue')}")
 
     # Clean up local database file
-        try:
-        except OSError:
-            pass
+        import shutil
+        shutil.rmtree(f".nemo/{DB_NAME}", ignore_errors=True)
 
     print("\n[PASS] Example 6 completed successfully!\n")
 

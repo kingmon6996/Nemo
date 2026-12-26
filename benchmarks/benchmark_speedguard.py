@@ -27,6 +27,7 @@ import os
 import sys
 import time
 import random
+import tempfile
 
 # Ensure nemo is found
 PACKAGE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "package"))
@@ -36,6 +37,16 @@ if PACKAGE_DIR not in sys.path:
 import nemo
 
 def run_speedguard_audit(scale=100000):
+    original_cwd = os.getcwd()
+    with tempfile.TemporaryDirectory(prefix="nemo-speedguard-") as workdir:
+        try:
+            os.chdir(workdir)
+            _run_speedguard_audit(scale)
+        finally:
+            os.chdir(original_cwd)
+
+
+def _run_speedguard_audit(scale):
     print("=" * 80)
     print("NEMO SPEED-GUARD BENCHMARK AUDIT (PHASE 7.2)")
     print("=" * 80)
@@ -146,6 +157,7 @@ def run_speedguard_audit(scale=100000):
 
     # Clean up
     conn.close()
+    db.close()
     for ext in ["", ".meta"]:
         p = db_path + ext
         if os.path.exists(p):

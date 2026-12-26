@@ -20,6 +20,7 @@ async batch inserts, async streaming fetches, and async connection pooling.
 """
 
 import asyncio
+import shutil
 import time
 import nemo
 
@@ -28,17 +29,26 @@ DB_NAME = "example2_async_demo"
 async def async_worker_insert(pool, worker_id: int, num_records: int):
     """Simulates a concurrent async worker inserting records via connection pool."""
     async with pool.acquire() as conn:
+        batch = []
         for i in range(num_records):
-            item_id = worker_id * 10000 + i
-            await conn.execute(
-                f"INSERT INTO telemetry (device_id, temperature, humidity, reading_time) "
-                f"VALUES ('sensor_{worker_id}', {20.0 + (i % 15)}, {50.0 + (i % 20)}, '2026-10-25T14:00:00Z');"
-            )
+            batch.append((
+                f"sensor_{worker_id}",
+                20.0 + (i % 15),
+                50.0 + (i % 20),
+                "2026-10-25T14:00:00Z",
+            ))
+        await conn.executemany(
+            "INSERT INTO telemetry (device_id, temperature, humidity, reading_time) "
+            "VALUES (?, ?, ?, ?);",
+            batch,
+        )
 
 async def main():
     print("=" * 70)
     print("   NEMO DATABASE ENGINE — EXAMPLE 2: ASYNCHRONOUS CONCURRENCY")
     print("=" * 70)
+
+    shutil.rmtree(f".nemo/{DB_NAME}", ignore_errors=True)
 
     # 1. Open Database
     print(f"\n[1] Initializing async connection to database '{DB_NAME}'...")
@@ -99,9 +109,7 @@ async def main():
                 print(f"    - ID: {r[0]} | Device: {r[1]:<15} | Temp: {r[2]:.1f}°C | Humidity: {r[3]:.1f}%")
 
     # Clean up local database file
-        try:
-        except OSError:
-            pass
+    shutil.rmtree(f".nemo/{DB_NAME}", ignore_errors=True)
 
     print("\n[PASS] Example 2 completed successfully!\n")
 

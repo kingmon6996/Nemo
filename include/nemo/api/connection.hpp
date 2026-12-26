@@ -35,6 +35,21 @@ public:
     // Execute SQL with parameters
     nemo::Result<api::Result> execute(std::string_view sql, std::span<const types::Value> parameters);
 
+    // Execute a parameterized INSERT across a contiguous batch of rows
+    nemo::Result<std::size_t> execute_batch(
+        std::string_view sql,
+        std::span<types::Value> flat_values,
+        std::size_t row_count,
+        std::size_t arity);
+    nemo::Result<std::size_t> execute_batch(
+        std::string_view sql,
+        std::span<const types::Value> flat_values,
+        std::size_t row_count,
+        std::size_t arity);
+    nemo::Result<std::size_t> execute_batch(
+        std::string_view sql,
+        std::span<const std::vector<types::Value>> rows);
+
     // Prepare a statement for reuse
     nemo::Result<PreparedStatement> prepare(std::string_view sql);
 
@@ -68,7 +83,7 @@ public:
     
 private:
     friend class nemo::Database;
-    nemo::Result<void> begin_transaction_state();
+    nemo::Result<void> begin_transaction_state(bool is_explicit = true);
     nemo::Result<api::Result> execute_impl(
         std::string_view sql, std::span<const types::Value> parameters);
     std::unique_ptr<ConnectionImpl> m_impl;

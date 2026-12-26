@@ -53,9 +53,11 @@ DiskManager::DiskManager(DiskManager&& other) noexcept
     , m_file_manager(std::move(other.m_file_manager))
     , m_free_page_manager(std::move(other.m_free_page_manager))
     , m_wal_manager(other.m_wal_manager)
+    , m_extended_pages(other.m_extended_pages)
     , m_is_open(other.m_is_open)
 {
     other.m_wal_manager = nullptr;
+    other.m_extended_pages = 0;
     other.m_is_open = false;
 }
 
@@ -67,8 +69,10 @@ DiskManager& DiskManager::operator=(DiskManager&& other) noexcept {
         m_file_manager = std::move(other.m_file_manager);
         m_free_page_manager = std::move(other.m_free_page_manager);
         m_wal_manager = other.m_wal_manager;
+        m_extended_pages = other.m_extended_pages;
         m_is_open = other.m_is_open;
         other.m_wal_manager = nullptr;
+        other.m_extended_pages = 0;
         other.m_is_open = false;
     }
     return *this;
@@ -122,6 +126,7 @@ Result<void> DiskManager::init_new_database(const std::filesystem::path& path) {
     m_db_header.free_page_root = PageID(0);
     m_db_header.next_page_id = PageID(1); // Page 0 is header
     m_db_header.flags = 0;
+    m_extended_pages = 1;
     
     // Calculate header checksum
     Page page0(PageID(0), m_config.page_size());
@@ -156,6 +161,7 @@ Result<void> DiskManager::load_existing_database(const std::filesystem::path& pa
     }
 
     m_is_open = true; // Need to be true for read_page to work
+    m_extended_pages = size_res.value() / m_config.page_size();
     
     auto page0_res = read_page(PageID(0));
     if (!page0_res) {
@@ -301,7 +307,8 @@ Result<void> DiskManager::write_page_impl(const Page& page, bool log_page_image)
         header = page.read_header();
     }
 
-    std::vector<std::byte> before(page.data().size(), std::byte{0});
+    thread_local std::vector<std::byte> before;
+    before.assign(page.data().size(), std::byte{0});
     if (log_page_image && m_wal_manager != nullptr) {
         auto current_size = m_file_manager.file_size();
         if (!current_size) return Result<void>(current_size.error());
@@ -315,18 +322,16 @@ Result<void> DiskManager::write_page_impl(const Page& page, bool log_page_image)
         } else if (offset_res.value() < current_size.value()) {
             return Result<void>(Status::Corruption);
         } else if (page.id().value() != 0) {
-            Page unallocated_page(page.id(), m_config.page_size());
             PageHeader unallocated_header{};
             unallocated_header.page_id = page.id();
             unallocated_header.page_type = PageType::Invalid;
-            unallocated_page.write_header(unallocated_header);
-            unallocated_header.checksum = calculate_checksum(unallocated_page.data());
-            unallocated_page.write_header(unallocated_header);
-            std::copy(unallocated_page.data().begin(), unallocated_page.data().end(),
-                      before.begin());
+            std::memcpy(before.data(), &unallocated_header, sizeof(PageHeader));
+            unallocated_header.checksum = calculate_checksum(before);
+            std::memcpy(before.data(), &unallocated_header, sizeof(PageHeader));
         }
 
-        std::vector<std::uint8_t> payload;
+        thread_local std::vector<std::uint8_t> payload;
+        payload.clear();
         payload.reserve(12 + before.size() + page.data().size());
         append_u64(payload, page.id().value());
         append_u32(payload, static_cast<std::uint32_t>(page.data().size()));
@@ -362,7 +367,8 @@ Result<void> DiskManager::write_page_impl(const Page& page, bool log_page_image)
     return m_file_manager.write(offset_res.value(), page.data());
 }
 
-Result<PageID> DiskManager::allocate_page() {
+Result<PageID> DiskManager::reserve_page_id() {
+    std::lock_guard<std::mutex> alloc_lock(m_alloc_mutex);
     if (!m_is_open) return Result<PageID>(Status::InvalidState);
 
     auto free_res = m_free_page_manager.allocate();
@@ -373,15 +379,58 @@ Result<PageID> DiskManager::allocate_page() {
     PageID new_id = m_db_header.next_page_id;
     m_db_header.next_page_id = PageID(new_id.value() + 1);
 
-    // Initialize with zeroes and write it so file size increases
+    // Extend underlying file in multi-page extents so page-aligned reads stay valid
+    // without forcing a per-page WAL flush + disk write.
+    if (new_id.value() >= m_extended_pages) {
+        if (auto fsz = m_file_manager.file_size()) {
+            const std::uint64_t disk_pages = fsz.value() / m_config.page_size();
+            if (disk_pages > m_extended_pages) {
+                m_extended_pages = disk_pages;
+            }
+        }
+        if (new_id.value() >= m_extended_pages) {
+            constexpr std::uint64_t EXTENT_PAGES = 64;
+            const std::uint64_t target_pages = new_id.value() + EXTENT_PAGES;
+            const std::uint64_t grow_pages = target_pages - m_extended_pages;
+            std::vector<std::byte> zeros(
+                static_cast<std::size_t>(grow_pages * m_config.page_size()), std::byte{0});
+            const std::uint64_t ext_offset = m_extended_pages * m_config.page_size();
+            auto write_res = m_file_manager.write(ext_offset, zeros);
+            if (!write_res) return Result<PageID>(write_res.error());
+            m_extended_pages = target_pages;
+        }
+    }
+    return new_id;
+}
+
+Result<PageID> DiskManager::allocate_page() {
+    std::lock_guard<std::mutex> alloc_lock(m_alloc_mutex);
+    if (!m_is_open) return Result<PageID>(Status::InvalidState);
+
+    auto free_res = m_free_page_manager.allocate();
+    if (free_res) {
+        return free_res.value();
+    }
+
+    PageID new_id = m_db_header.next_page_id;
+    m_db_header.next_page_id = PageID(new_id.value() + 1);
+
+    // Initialize empty page on disk (without forcing a per-page WAL sync unless dirty-written)
     Page empty_page(new_id, m_config.page_size());
     PageHeader empty_header{};
     empty_header.page_id = new_id;
     empty_header.page_type = PageType::Invalid;
     empty_page.write_header(empty_header);
+    empty_header.checksum = calculate_checksum(empty_page.data());
+    empty_page.write_header(empty_header);
 
-    auto write_res = write_page(empty_page);
+    auto offset_res = calculate_offset(new_id);
+    if (!offset_res) return Result<PageID>(offset_res.error());
+    auto write_res = m_file_manager.write(offset_res.value(), empty_page.data());
     if (!write_res) return Result<PageID>(write_res.error());
+    if (new_id.value() + 1 > m_extended_pages) {
+        m_extended_pages = new_id.value() + 1;
+    }
 
     return new_id;
 }
@@ -564,6 +613,9 @@ Result<void> DiskManager::persist_free_page_bitmap() {
         page.write_header(header);
         auto write_result = write_page(page);
         if (!write_result) return write_result;
+        if (new_id.value() + 1 > m_extended_pages) {
+            m_extended_pages = new_id.value() + 1;
+        }
         bitmap_page_ids.push_back(new_id);
     } while (true);
 

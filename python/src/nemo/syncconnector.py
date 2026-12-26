@@ -58,13 +58,22 @@ class SyncResult(Iterator):
         return self._native.statistics()
 
 class SyncPreparedStatement:
+    __slots__ = ("_native", "_conn_id", "_has_logging")
     def __init__(self, native_stmt, conn_id: str):
         self._native = native_stmt
         self._conn_id = conn_id
+        cfg = get_config()
+        self._has_logging = bool(cfg.query_logging or cfg.slow_query_threshold_ms is not None)
 
     def execute(self, *parameters: object) -> SyncResult:
-        with QueryContext("EXECUTE_PREPARED", "<prepared_statement>", parameters, self._conn_id):
-            return SyncResult(self._native.execute(parameters))
+        if len(parameters) == 1 and isinstance(parameters[0], (tuple, list)):
+            params = parameters[0]
+        else:
+            params = parameters
+        if self._has_logging:
+            with QueryContext("EXECUTE_PREPARED", "<prepared_statement>", params, self._conn_id):
+                return SyncResult(self._native.execute(params))
+        return SyncResult(self._native.execute(params))
 
 class SyncTransaction:
     def __init__(self, connection):
@@ -79,8 +88,8 @@ class SyncTransaction:
                 txn_logger.debug(f"Transaction {self._id} started", extra={"conn_id": self._conn._id, "txn_id": self._id})
             if hasattr(self._conn._native, "transaction"):
                 self._native_txn = self._conn._native.transaction()
-            # Issue BEGIN so the C++ engine knows a transaction is open
-            self._conn.execute("BEGIN;")
+            else:
+                self._conn.execute("BEGIN;")
             self._active = True
         return self
 
@@ -138,9 +147,9 @@ class SyncConnection:
     __slots__ = ("_native", "_id", "_has_logging")
     def __init__(self, native_conn):
         self._native = native_conn
-        self._id = uuid.uuid4().hex[:8]
         cfg = get_config()
         self._has_logging = bool(cfg.query_logging or cfg.slow_query_threshold_ms is not None)
+        self._id = uuid.uuid4().hex[:8] if self._has_logging else ""
         if conn_logger.isEnabledFor(logging.DEBUG):
             conn_logger.debug(f"Connection acquired", extra={"conn_id": self._id})
 

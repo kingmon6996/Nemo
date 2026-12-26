@@ -3,7 +3,6 @@
 
 #include "nemo/wal/lsn.hpp"
 #include <string>
-#include <fstream>
 #include <vector>
 #include <cstdint>
 
@@ -25,6 +24,8 @@ public:
 
     WALSegment(const std::string& directory, std::uint64_t segment_id);
     ~WALSegment();
+    WALSegment(const WALSegment&) = delete;
+    WALSegment& operator=(const WALSegment&) = delete;
 
     // Open for reading (existing segment)
     bool open_read();
@@ -53,8 +54,13 @@ private:
     std::uint64_t m_segment_id;
     LSN m_start_lsn{LSN::invalid()};
     std::uint64_t m_size{0};
-    
-    std::fstream m_file;
+
+#ifdef _WIN32
+    void* m_handle{nullptr}; // Native Win32 HANDLE kept open across flushes
+#else
+    int m_fd{-1};            // Native POSIX fd kept open across flushes
+#endif
+    bool m_is_open{false};
     bool m_write_mode{false};
     
     std::string build_path(const std::string& directory, std::uint64_t segment_id);

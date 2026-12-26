@@ -31,10 +31,10 @@ def main():
 
                 print("\n[2] Ingesting exact decimal transactions...")
                 entries = [
-                    ("ACC-901", 1000000.55),
-                    ("ACC-901", 0.10),
-                    ("ACC-901", 0.20),
-                    ("ACC-901", -50000.75),
+                    ("ACC-901", "1000000.55"),
+                    ("ACC-901", "0.10"),
+                    ("ACC-901", "0.20"),
+                    ("ACC-901", "-50000.75"),
                 ]
                 conn.executemany("INSERT INTO ledger (account_nr, amount) VALUES (?, ?);", entries)
 

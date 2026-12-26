@@ -19,6 +19,8 @@ const std::unordered_map<std::string, TypeID>& get_alias_map() {
         {"BOOL", TypeID::Boolean},
         
         // Integers
+        {"TINYINT", TypeID::SmallInt},
+        {"INT1", TypeID::SmallInt},
         {"SMALLINT", TypeID::SmallInt},
         {"INT2", TypeID::SmallInt},
         

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(
     Nemo
-    VERSION 0.2.3
+    VERSION 0.2.4
     DESCRIPTION "Nemo: A high-performance embedded relational database engine"
     LANGUAGES CXX
 )

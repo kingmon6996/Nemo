@@ -9,6 +9,7 @@
 #include "nemo/transaction/transaction_id.hpp"
 #include <mutex>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <string>
 #include <vector>
@@ -99,6 +100,8 @@ private:
 
     std::mutex m_append_mutex; // Protects LSN generation and buffer append
     std::mutex m_flush_mutex;  // Protects disk flush operations
+    std::condition_variable m_flush_cv;
+    bool m_flush_in_progress{false};
 
     std::unique_ptr<WALSegment> m_current_segment;
     std::uint64_t m_current_segment_id{1};
@@ -119,7 +122,7 @@ private:
     static bool should_wait_for_group_commit(std::size_t buffered_bytes) noexcept;
     LSN append_locked(LogRecord& record);
     void roll_segment_if_needed();
-    void execute_flush(bool wait_for_batch);
+    void execute_flush(bool wait_for_batch, std::uint64_t target_lsn = 0);
 };
 
 } // namespace nemo::wal

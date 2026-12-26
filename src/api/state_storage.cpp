@@ -11,6 +11,7 @@
 #include "nemo/catalog/table_metadata.hpp"
 #include "nemo/types/type_serializer.hpp"
 #include "nemo/logging/logger.hpp"
+#include "nemo/wal/log_reader.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,9 +29,9 @@ constexpr std::array<std::byte, 8> STATE_MAGIC{
     std::byte{0x53}, std::byte{0x54}, std::byte{0x41}, std::byte{0x31}};
 constexpr std::array<std::byte, 4> PAGE_MAGIC{
     std::byte{0x4E}, std::byte{0x53}, std::byte{0x54}, std::byte{0x31}};
-constexpr std::uint32_t FORMAT_VERSION = 2;
+constexpr std::uint32_t FORMAT_VERSION = 3;
 constexpr std::size_t PAGE_LINK_SIZE = 24;
-constexpr std::uint32_t MAX_ITEMS = 10'000'000;
+constexpr std::uint32_t MAX_ITEMS = 100'000'000;
 constexpr std::uint32_t MAX_FIELD_SIZE = 64 * 1024 * 1024;
 constexpr std::uint64_t MAX_STATE_SIZE = 16ULL * 1024ULL * 1024ULL * 1024ULL;
 
@@ -207,6 +208,10 @@ bool serialize_state(const SharedDatabaseState& state, Writer& writer) {
     std::shared_lock db_lock(state.db_mutex);
     writer.bytes(STATE_MAGIC);
     writer.u32(FORMAT_VERSION);
+    const std::uint64_t persisted_lsn = state.wal_manager
+        ? state.wal_manager->get_flushed_lsn().value()
+        : state.last_persisted_lsn.load(std::memory_order_acquire);
+    writer.u64(persisted_lsn);
 
     if (state.sequences.size() > MAX_ITEMS || state.tables.size() > MAX_ITEMS ||
         state.views.size() > MAX_ITEMS || state.indexes.size() > MAX_ITEMS) {
@@ -251,21 +256,29 @@ bool serialize_state(const SharedDatabaseState& state, Writer& writer) {
             writer.string(column.sequence_name);
         }
 
-        std::uint32_t visible_rows = 0;
-        for (std::size_t row = 0; row < table->sample_rows.size(); ++row) {
-            if (table->is_row_visible(row)) {
-                if (visible_rows == MAX_ITEMS) return false;
-                ++visible_rows;
-            }
-        }
-        if (table->storage_record_ids.size() != table->sample_rows.size()) return false;
         writer.u64(table->storage_root_page.value());
-        writer.u32(visible_rows);
-        for (std::size_t row = 0; row < table->sample_rows.size(); ++row) {
-            if (!table->is_row_visible(row)) continue;
-            const auto& record_id = table->storage_record_ids[row];
-            if (!record_id.is_valid()) return false;
-            writer.record_id(record_id);
+        writer.u64(table->storage_tail_page.value());
+        const bool store_page_chain_only =
+            table->paged_only || table->sample_rows.size() > TableData::ROW_CACHE_CAP;
+        writer.u8(store_page_chain_only ? 1 : 0);
+        if (store_page_chain_only) {
+            writer.u64(static_cast<std::uint64_t>(table->total_rows));
+        } else {
+            std::uint32_t visible_rows = 0;
+            for (std::size_t row = 0; row < table->sample_rows.size(); ++row) {
+                if (table->is_row_visible(row)) {
+                    if (visible_rows == MAX_ITEMS) return false;
+                    ++visible_rows;
+                }
+            }
+            if (table->storage_record_ids.size() != table->sample_rows.size()) return false;
+            writer.u32(visible_rows);
+            for (std::size_t row = 0; row < table->sample_rows.size(); ++row) {
+                if (!table->is_row_visible(row)) continue;
+                const auto& record_id = table->storage_record_ids[row];
+                if (!record_id.is_valid()) return false;
+                writer.record_id(record_id);
+            }
         }
     }
 
@@ -282,6 +295,7 @@ bool serialize_state(const SharedDatabaseState& state, Writer& writer) {
 
 bool load_state_bytes(
     std::span<const std::byte> bytes,
+    std::uint64_t& persisted_lsn_out,
     std::unordered_map<std::string, std::shared_ptr<Sequence>>& sequences,
     std::unordered_map<std::string, std::shared_ptr<TableData>>& tables,
     std::unordered_map<std::string, std::string>& views,
@@ -292,7 +306,8 @@ bool load_state_bytes(
     }
     Reader reader(bytes.subspan(STATE_MAGIC.size()));
     const auto version = reader.u32();
-    if (version != 1 && version != FORMAT_VERSION) return false;
+    if (version != 1 && version != 2 && version != FORMAT_VERSION) return false;
+    persisted_lsn_out = (version >= 3) ? reader.u64() : 0;
 
     const auto sequence_count = reader.u32();
     if (sequence_count > MAX_ITEMS) return false;
@@ -328,6 +343,11 @@ bool load_state_bytes(
     for (std::uint32_t i = 0; i < table_count; ++i) {
         auto table = std::make_shared<TableData>();
         table->name = reader.string();
+        table->lower_name.reserve(table->name.size());
+        for (const auto ch : table->name) {
+            table->lower_name.push_back(static_cast<char>(
+                std::tolower(static_cast<unsigned char>(ch))));
+        }
         const auto auto_idx = reader.u64();
         if (auto_idx > std::numeric_limits<std::size_t>::max()) return false;
         table->autoincrement_col_idx = static_cast<std::size_t>(auto_idx);
@@ -376,18 +396,28 @@ bool load_state_bytes(
                 table->sample_rows.push_back(std::move(row));
                 table->row_flags.push_back(0x01);
             }
+            table->total_rows = table->sample_rows.size();
         } else {
             table->storage_root_page = PageID(reader.u64());
-            const auto record_count = reader.u32();
-            if (record_count > MAX_ITEMS) return false;
-            table->storage_record_ids.reserve(record_count);
-            for (std::uint32_t row_idx = 0; row_idx < record_count; ++row_idx) {
-                table->storage_record_ids.push_back(reader.record_id());
+            table->storage_tail_page = (version >= 3) ? PageID(reader.u64()) : PageID{};
+            const std::uint8_t paged_chain_only = (version >= 3) ? reader.u8() : 0;
+            if (paged_chain_only > 1) return false;
+            if (paged_chain_only != 0) {
+                table->paged_only = true;
+                table->total_rows = static_cast<std::size_t>(reader.u64());
+            } else {
+                const auto record_count = reader.u32();
+                if (record_count > MAX_ITEMS) return false;
+                table->storage_record_ids.reserve(record_count);
+                for (std::uint32_t row_idx = 0; row_idx < record_count; ++row_idx) {
+                    table->storage_record_ids.push_back(reader.record_id());
+                }
+                const bool empty_root = (table->storage_root_page.value() == 0 || !table->storage_root_page.is_valid());
+                if ((record_count == 0) != empty_root) return false;
+                table->total_rows = record_count;
             }
-            if ((record_count == 0) != (table->storage_root_page.value() == 0)) return false;
-            table->total_rows = record_count;
         }
-        if (version == 1) table->total_rows = table->sample_rows.size();
+        table->page_cache_current = true;
         if (!tables.emplace(table->name, std::move(table)).second) return false;
     }
 
@@ -452,110 +482,65 @@ bool collect_table_pages(storage::BufferPool* pool, PageID root,
     return true;
 }
 
-nemo::Result<std::vector<PageID>> persist_table_rows(
-    SharedDatabaseState& state, storage::BufferPool* pool) {
-    std::vector<PageID> old_pages;
-    std::shared_lock db_lock(state.db_mutex);
-    for (const auto& name : sorted_string_keys(state.tables)) {
-        const auto& table = state.tables.at(name);
-        std::unique_lock table_lock(table->mutex);
-        std::vector<PageID> previous_pages;
-        if (table->storage_root_page.value() != 0 &&
-            table->storage_root_page.is_valid() &&
-            !collect_table_pages(pool, table->storage_root_page, previous_pages)) {
-            return nemo::Status::Corruption;
-        }
-        old_pages.insert(old_pages.end(), previous_pages.begin(), previous_pages.end());
-
-        storage::TupleLayout layout;
-        for (const auto& column : table->columns) {
-            const auto type = static_cast<types::TypeID>(column.type);
-            if (type >= types::TypeID::Invalid) return nemo::Status::Corruption;
-            layout.add_column(type);
-        }
-
-        PageID root(0);
-        PageID current{};
-        std::vector<storage::RecordID> record_ids(table->sample_rows.size());
-        for (std::size_t row_index = 0; row_index < table->sample_rows.size(); ++row_index) {
-            if (!table->is_row_visible(row_index)) continue;
-            const auto& values = table->sample_rows[row_index];
-            if (values.size() != table->columns.size()) return nemo::Status::Corruption;
-            std::vector<types::Value> normalized_values;
-            normalized_values.reserve(values.size());
-            for (std::size_t column_index = 0; column_index < values.size(); ++column_index) {
-                const auto type = static_cast<types::TypeID>(
-                    table->columns[column_index].type);
-                if (values[column_index].is_null()) {
-                    normalized_values.emplace_back(type);
-                } else if (values[column_index].type() == type) {
-                    normalized_values.push_back(values[column_index]);
-                } else {
-                    auto cast = types::TypeCast::cast(values[column_index], type);
-                    if (!cast) return nemo::Status::InvalidArgument;
-                    normalized_values.push_back(std::move(*cast));
-                }
-            }
-            storage::Record record(std::move(normalized_values));
-            const auto record_bytes = storage::RecordSerializer::serialize(record, layout);
-
-            if (!current.is_valid()) {
-                auto handle = pool->allocate_page();
-                if (!handle) return handle.error();
-                storage::TablePage page(std::move(handle.value()));
-                page.init();
-                root = page.page_id();
-                current = root;
-            }
-
-            auto handle = pool->fetch_page(current);
-            if (!handle) return handle.error();
-            storage::TablePage page(std::move(handle.value()));
-            auto inserted = page.insert(record_bytes);
-            if (!inserted && inserted.error() == nemo::Status::InternalError) {
-                auto compact_result = page.compact();
-                if (!compact_result) return compact_result.error();
-                inserted = page.insert(record_bytes);
-            }
-            if (!inserted && inserted.error() == nemo::Status::InternalError) {
-                auto next_handle = pool->allocate_page();
-                if (!next_handle) return next_handle.error();
-                storage::TablePage next_page(std::move(next_handle.value()));
-                next_page.init();
-                next_page.set_prev_page_id(current);
-                const PageID next_id = next_page.page_id();
-                page.set_next_page_id(next_id);
-                current = next_id;
-                inserted = next_page.insert(record_bytes);
-            }
-            if (!inserted) return inserted.error();
-            record_ids[row_index] = inserted.value();
-        }
-
-        table->storage_root_page = root;
-        table->storage_record_ids = std::move(record_ids);
-        table->page_cache_current = false;
-    }
-    return old_pages;
-}
-
-nemo::Result<std::vector<std::byte>> serialize_table_row(
-    const TableData& table, const std::vector<types::Value>& values) {
+nemo::Result<std::vector<std::byte>> serialize_table_row_fast_impl(
+    TableData& table, const std::vector<types::Value>& values) {
     if (values.size() != table.columns.size()) {
         NEMO_LOG_ERROR("Storage", "SQL row width does not match table schema");
         return nemo::Status::InvalidArgument;
     }
-    storage::TupleLayout layout;
+    table.ensure_layout();
+    const auto& layout = *table.cached_layout;
+    const auto& col_types = table.cached_col_types;
+    bool all_exact_non_null = true;
+    for (std::size_t column_index = 0; column_index < values.size(); ++column_index) {
+        const auto type = col_types[column_index];
+        if (type >= types::TypeID::Invalid) return nemo::Status::Corruption;
+        if (values[column_index].is_null() || values[column_index].type() != type) {
+            all_exact_non_null = false;
+            break;
+        }
+    }
+    if (all_exact_non_null) {
+        try {
+            std::vector<std::byte> encoded;
+            storage::RecordSerializer::serialize_fields_into(values, layout, encoded);
+            return encoded;
+        } catch (const std::exception& error) {
+            NEMO_LOG_ERROR("Storage", error.what());
+            return nemo::Status::InvalidArgument;
+        }
+    }
+
     std::vector<types::Value> normalized_values;
     normalized_values.reserve(values.size());
     for (std::size_t column_index = 0; column_index < values.size(); ++column_index) {
-        const auto type = static_cast<types::TypeID>(table.columns[column_index].type);
+        const auto type = col_types[column_index];
         if (type >= types::TypeID::Invalid) return nemo::Status::Corruption;
-        layout.add_column(type);
         if (values[column_index].is_null()) {
             normalized_values.emplace_back(type);
         } else if (values[column_index].type() == type) {
             normalized_values.push_back(values[column_index]);
+        } else if (type == types::TypeID::SmallInt) {
+            std::int64_t numeric = 0;
+            if (values[column_index].type() == types::TypeID::BigInt) {
+                numeric = values[column_index].get<std::int64_t>();
+            } else if (values[column_index].type() == types::TypeID::Integer) {
+                numeric = values[column_index].get<std::int32_t>();
+            } else {
+                auto cast = types::TypeCast::cast(values[column_index], type);
+                if (!cast) {
+                    NEMO_LOG_ERROR("Storage", "SQL row value cannot be cast to SMALLINT");
+                    return nemo::Status::InvalidArgument;
+                }
+                normalized_values.push_back(std::move(*cast));
+                continue;
+            }
+            if (numeric < std::numeric_limits<std::int16_t>::min() ||
+                numeric > std::numeric_limits<std::int16_t>::max()) {
+                NEMO_LOG_ERROR("Storage", "SMALLINT value is out of range");
+                return nemo::Status::InvalidArgument;
+            }
+            normalized_values.emplace_back(static_cast<std::int16_t>(numeric));
         } else {
             auto cast = types::TypeCast::cast(values[column_index], type);
             if (!cast) {
@@ -566,21 +551,30 @@ nemo::Result<std::vector<std::byte>> serialize_table_row(
         }
     }
     try {
-        return storage::RecordSerializer::serialize(
-            storage::Record(std::move(normalized_values)), layout);
+        std::vector<std::byte> encoded;
+        storage::RecordSerializer::serialize_fields_into(normalized_values, layout, encoded);
+        return encoded;
     } catch (const std::exception& error) {
         NEMO_LOG_ERROR("Storage", error.what());
         return nemo::Status::InvalidArgument;
     }
 }
 
-nemo::Result<storage::RecordID> append_table_record(
+nemo::Result<std::vector<std::byte>> serialize_table_row(
+    const TableData& table, const std::vector<types::Value>& values) {
+    return serialize_table_row_fast_impl(const_cast<TableData&>(table), values);
+}
+
+nemo::Result<storage::RecordID> append_table_record_span(
     SharedDatabaseState& state, TableData& table,
-    const std::vector<std::byte>& record_bytes) {
+    std::span<const std::byte> record_bytes) {
     auto* pool = state.buffer_pool;
     if (pool == nullptr) return storage::RecordID{};
 
-    PageID current = table.storage_root_page;
+    // O(1) append via cached tail page when available
+    PageID current = table.storage_tail_page.is_valid()
+        ? table.storage_tail_page
+        : table.storage_root_page;
     if (!current.is_valid() || current.value() == 0) {
         auto allocated = pool->allocate_page();
         if (!allocated) return allocated.error();
@@ -595,6 +589,8 @@ nemo::Result<storage::RecordID> append_table_record(
                 return inserted.error();
             }
             table.storage_root_page = root;
+            table.storage_tail_page = root;
+            table.page_ids.push_back(root);
             return inserted.value();
         }
     }
@@ -612,7 +608,10 @@ nemo::Result<storage::RecordID> append_table_record(
                 if (!compacted) return compacted.error();
                 inserted = page.insert(record_bytes);
             }
-            if (inserted) return inserted.value();
+            if (inserted) {
+                table.storage_tail_page = current;
+                return inserted.value();
+            }
             if (inserted.error() != nemo::Status::InternalError) return inserted.error();
             next = page.next_page_id();
             last = current;
@@ -638,7 +637,64 @@ nemo::Result<storage::RecordID> append_table_record(
     if (!last_handle) return last_handle.error();
     storage::TablePage last_page(std::move(last_handle.value()));
     last_page.set_next_page_id(new_page_id);
+    table.storage_tail_page = new_page_id;
+    table.page_ids.push_back(new_page_id);
     return new_record_id;
+}
+
+nemo::Result<storage::RecordID> append_table_record(
+    SharedDatabaseState& state, TableData& table,
+    const std::vector<std::byte>& record_bytes) {
+    return append_table_record_span(
+        state, table, std::span<const std::byte>(record_bytes.data(), record_bytes.size()));
+}
+
+nemo::Result<std::vector<PageID>> persist_table_rows(
+    SharedDatabaseState& state, storage::BufferPool* pool) {
+    (void)pool;
+    std::vector<PageID> old_pages;
+    std::shared_lock db_lock(state.db_mutex);
+    for (const auto& name : sorted_string_keys(state.tables)) {
+        const auto& table = state.tables.at(name);
+        std::unique_lock table_lock(table->mutex);
+        if (table->paged_only) {
+            table->page_cache_current = true;
+            continue;
+        }
+        // Check if all visible rows already have valid RecordIDs in TablePages
+        bool all_backed = !table->sample_rows.empty() &&
+            table->storage_record_ids.size() == table->sample_rows.size() &&
+            table->storage_root_page.is_valid();
+        if (all_backed) {
+            for (std::size_t row_index = 0; row_index < table->sample_rows.size(); ++row_index) {
+                if (table->is_row_visible(row_index) &&
+                    !table->storage_record_ids[row_index].is_valid()) {
+                    all_backed = false;
+                    break;
+                }
+            }
+        }
+        if (all_backed || table->sample_rows.empty()) {
+            table->page_cache_current = true;
+            continue;
+        }
+
+        // Only backfill rows that are visible and lack a valid RecordID (e.g. legacy migration)
+        if (table->storage_record_ids.size() < table->sample_rows.size()) {
+            table->storage_record_ids.resize(table->sample_rows.size());
+        }
+        for (std::size_t row_index = 0; row_index < table->sample_rows.size(); ++row_index) {
+            if (!table->is_row_visible(row_index)) continue;
+            if (table->storage_record_ids[row_index].is_valid()) continue;
+            auto encoded = serialize_table_row_fast_impl(*table, table->sample_rows[row_index]);
+            if (!encoded) return encoded.error();
+            auto rid = append_table_record(state, *table, encoded.value());
+            if (!rid) return rid.error();
+            table->storage_record_ids[row_index] = rid.value();
+        }
+        table->page_cache_current = true;
+    }
+    return old_pages;
 }
 
 nemo::Result<void> erase_record(
@@ -733,21 +789,18 @@ nemo::Result<void> refresh_table_rows(SharedDatabaseState& state, TableData& tab
     if (state.buffer_pool == nullptr) return {};
     {
         std::shared_lock table_lock(table.mutex);
-        const bool cache_has_only_live_records =
-            table.storage_record_ids.size() == table.sample_rows.size() &&
-            table.row_flags.size() == table.sample_rows.size() &&
-            std::all_of(table.storage_record_ids.begin(), table.storage_record_ids.end(),
-                [](const storage::RecordID& record_id) { return record_id.is_valid(); }) &&
-            std::all_of(table.row_flags.begin(), table.row_flags.end(),
-                [](std::uint8_t flags) { return (flags & 0x03) == 0x01; });
-        if (table.page_cache_current && cache_has_only_live_records) return {};
+        if (table.paged_only || table.page_cache_current) {
+            return {};
+        }
     }
 
-    std::string table_name;
-    table_name.reserve(table.name.size());
-    for (const auto ch : table.name) {
-        table_name.push_back(static_cast<char>(
-            std::tolower(static_cast<unsigned char>(ch))));
+    std::string table_name = table.lower_name;
+    if (table_name.empty()) {
+        table_name.reserve(table.name.size());
+        for (const auto ch : table.name) {
+            table_name.push_back(static_cast<char>(
+                std::tolower(static_cast<unsigned char>(ch))));
+        }
     }
 
     bool rows_replaced = false;
@@ -760,6 +813,7 @@ nemo::Result<void> refresh_table_rows(SharedDatabaseState& state, TableData& tab
         bool cache_matches = false;
         {
             std::shared_lock table_lock(table.mutex);
+            if (table.paged_only || table.page_cache_current) return {};
             cached_rows = table.sample_rows;
             cached_flags = table.row_flags;
             source_ids = table.storage_record_ids;
@@ -850,7 +904,7 @@ nemo::Result<std::optional<std::vector<types::Value>>> read_page_row(
     std::shared_lock table_lock(table.mutex);
     if (table.get_col_idx("id") != 0 ||
         row_index >= table.storage_record_ids.size() ||
-        !table.is_row_visible(row_index)) {
+        (!table.paged_only && !table.is_row_visible(row_index))) {
         return std::optional<std::vector<types::Value>>{};
     }
 
@@ -889,11 +943,234 @@ nemo::Result<std::optional<std::vector<types::Value>>> read_page_row(
     return std::optional<std::vector<types::Value>>(record.fields());
 }
 
+nemo::Result<std::vector<std::byte>> serialize_table_row_fast(
+    TableData& table, const std::vector<types::Value>& values) {
+    return serialize_table_row_fast_impl(table, values);
+}
+
+nemo::Result<storage::RecordID> insert_serialized_page_row(
+    SharedDatabaseState& state, TableData& table,
+    const std::vector<std::byte>& encoded_bytes) {
+    if (state.buffer_pool == nullptr) return storage::RecordID{};
+    return append_table_record(state, table, encoded_bytes);
+}
+
+nemo::Result<storage::RecordID> insert_serialized_page_row_span(
+    SharedDatabaseState& state, TableData& table,
+    std::span<const std::byte> encoded_bytes) {
+    if (state.buffer_pool == nullptr) return storage::RecordID{};
+    return append_table_record_span(state, table, encoded_bytes);
+}
+
+nemo::Result<void> insert_serialized_page_batch(
+    SharedDatabaseState& state, TableData& table,
+    const std::vector<std::vector<std::byte>>& encoded_batch,
+    std::vector<storage::RecordID>& out_record_ids) {
+    out_record_ids.clear();
+    out_record_ids.resize(encoded_batch.size());
+    auto* pool = state.buffer_pool;
+    if (pool == nullptr || encoded_batch.empty()) return {};
+
+    PageID current = table.storage_tail_page.is_valid()
+        ? table.storage_tail_page
+        : table.storage_root_page;
+
+    std::size_t idx = 0;
+    if (!current.is_valid() || current.value() == 0) {
+        auto allocated = pool->allocate_page();
+        if (!allocated) return allocated.error();
+        storage::TablePage page(std::move(allocated.value()));
+        page.init();
+        current = page.page_id();
+        table.storage_root_page = current;
+        table.storage_tail_page = current;
+        table.page_ids.push_back(current);
+
+        while (idx < encoded_batch.size()) {
+            auto ins = page.insert(encoded_batch[idx]);
+            if (!ins) {
+                if (ins.error() != nemo::Status::InternalError) return ins.error();
+                break;
+            }
+            out_record_ids[idx++] = ins.value();
+        }
+    }
+
+    while (idx < encoded_batch.size()) {
+        PageID next_id{};
+        {
+            auto handle = pool->fetch_page(current);
+            if (!handle) return handle.error();
+            storage::TablePage page(std::move(handle.value()));
+            while (idx < encoded_batch.size()) {
+                auto ins = page.insert(encoded_batch[idx]);
+                if (!ins && ins.error() == nemo::Status::InternalError) {
+                    auto compacted = page.compact();
+                    if (!compacted) return compacted.error();
+                    ins = page.insert(encoded_batch[idx]);
+                }
+                if (!ins) {
+                    if (ins.error() != nemo::Status::InternalError) return ins.error();
+                    break;
+                }
+                out_record_ids[idx++] = ins.value();
+            }
+            if (idx >= encoded_batch.size()) {
+                table.storage_tail_page = current;
+                break;
+            }
+            next_id = page.next_page_id();
+        }
+
+        if (next_id.is_valid()) {
+            current = next_id;
+            continue;
+        }
+
+        auto allocated = pool->allocate_page();
+        if (!allocated) return allocated.error();
+        PageID new_page_id;
+        {
+            storage::TablePage next_page(std::move(allocated.value()));
+            next_page.init();
+            next_page.set_prev_page_id(current);
+            new_page_id = next_page.page_id();
+            auto last_handle = pool->fetch_page(current);
+            if (!last_handle) return last_handle.error();
+            storage::TablePage last_page(std::move(last_handle.value()));
+            last_page.set_next_page_id(new_page_id);
+            table.storage_tail_page = new_page_id;
+            table.page_ids.push_back(new_page_id);
+            while (idx < encoded_batch.size()) {
+                auto ins = next_page.insert(encoded_batch[idx]);
+                if (!ins) {
+                    if (ins.error() != nemo::Status::InternalError) return ins.error();
+                    break;
+                }
+                out_record_ids[idx++] = ins.value();
+            }
+        }
+        current = new_page_id;
+    }
+
+    return {};
+}
+
+nemo::Result<void> insert_serialized_page_batch_packed(
+    SharedDatabaseState& state, TableData& table,
+    std::span<const std::byte> packed_bytes,
+    std::span<const std::pair<std::uint32_t, std::uint32_t>> slices,
+    std::vector<storage::RecordID>& out_record_ids,
+    std::vector<PageID>* out_full_pages) {
+    out_record_ids.clear();
+    out_record_ids.resize(slices.size());
+    auto* pool = state.buffer_pool;
+    if (pool == nullptr || slices.empty()) return {};
+
+    PageID current = table.storage_tail_page.is_valid()
+        ? table.storage_tail_page
+        : table.storage_root_page;
+
+    std::size_t idx = 0;
+    auto slice_span = [&](std::size_t i) -> std::span<const std::byte> {
+        return packed_bytes.subspan(slices[i].first, slices[i].second);
+    };
+
+    if (!current.is_valid() || current.value() == 0) {
+        auto allocated = pool->allocate_page();
+        if (!allocated) return allocated.error();
+        storage::TablePage page(std::move(allocated.value()));
+        page.init();
+        current = page.page_id();
+        table.storage_root_page = current;
+        table.storage_tail_page = current;
+        table.page_ids.push_back(current);
+
+        while (idx < slices.size()) {
+            auto ins = page.insert(slice_span(idx));
+            if (!ins) {
+                if (ins.error() != nemo::Status::InternalError) return ins.error();
+                break;
+            }
+            out_record_ids[idx++] = ins.value();
+        }
+        if (out_full_pages && idx < slices.size()) {
+            out_full_pages->push_back(current);
+        }
+    }
+
+    while (idx < slices.size()) {
+        PageID next_id{};
+        {
+            auto handle = pool->fetch_page(current);
+            if (!handle) return handle.error();
+            storage::TablePage page(std::move(handle.value()));
+            const std::size_t before_idx = idx;
+            while (idx < slices.size()) {
+                auto ins = page.insert(slice_span(idx));
+                if (!ins && ins.error() == nemo::Status::InternalError) {
+                    auto compacted = page.compact();
+                    if (!compacted) return compacted.error();
+                    ins = page.insert(slice_span(idx));
+                }
+                if (!ins) {
+                    if (ins.error() != nemo::Status::InternalError) return ins.error();
+                    break;
+                }
+                out_record_ids[idx++] = ins.value();
+            }
+            if (idx >= slices.size()) {
+                table.storage_tail_page = current;
+                if (out_full_pages && idx > before_idx) {
+                    out_full_pages->push_back(current);
+                }
+                break;
+            }
+            next_id = page.next_page_id();
+        }
+
+        if (next_id.is_valid()) {
+            current = next_id;
+            continue;
+        }
+
+        auto allocated = pool->allocate_page();
+        if (!allocated) return allocated.error();
+        PageID new_page_id;
+        {
+            storage::TablePage next_page(std::move(allocated.value()));
+            next_page.init();
+            next_page.set_prev_page_id(current);
+            new_page_id = next_page.page_id();
+            auto last_handle = pool->fetch_page(current);
+            if (!last_handle) return last_handle.error();
+            storage::TablePage last_page(std::move(last_handle.value()));
+            last_page.set_next_page_id(new_page_id);
+            table.storage_tail_page = new_page_id;
+            table.page_ids.push_back(new_page_id);
+            while (idx < slices.size()) {
+                auto ins = next_page.insert(slice_span(idx));
+                if (!ins) {
+                    if (ins.error() != nemo::Status::InternalError) return ins.error();
+                    break;
+                }
+                out_record_ids[idx++] = ins.value();
+            }
+        }
+        if (out_full_pages) {
+            out_full_pages->push_back(new_page_id);
+        }
+        current = new_page_id;
+    }
+
+    return {};
+}
+
 nemo::Result<storage::RecordID> insert_page_row(
     SharedDatabaseState& state, TableData& table,
     const std::vector<types::Value>& row) {
     if (state.buffer_pool == nullptr) return storage::RecordID{};
-    auto encoded = serialize_table_row(table, row);
+    auto encoded = serialize_table_row_fast_impl(table, row);
     if (!encoded) return encoded.error();
     return append_table_record(state, table, encoded.value());
 }
@@ -902,26 +1179,56 @@ nemo::Result<void> update_page_row(
     SharedDatabaseState& state, TableData& table, std::size_t row_index,
     const std::vector<types::Value>& row) {
     if (state.buffer_pool == nullptr) return {};
-    auto encoded = serialize_table_row(table, row);
+    auto encoded = serialize_table_row_fast_impl(table, row);
     if (!encoded) return encoded.error();
-    if (table.storage_record_ids.size() <= row_index) {
-        table.storage_record_ids.resize(row_index + 1);
+    storage::RecordID found_rid;
+    if (!table.paged_only) {
+        if (table.storage_record_ids.size() <= row_index) {
+            table.storage_record_ids.resize(row_index + 1);
+        }
+        found_rid = table.storage_record_ids[row_index];
+    } else if (table.storage_root_page.is_valid()) {
+        std::size_t seen = 0;
+        for (PageID pid = table.storage_root_page; pid.is_valid();) {
+            auto handle = state.buffer_pool->fetch_page(pid);
+            if (!handle) return handle.error();
+            storage::TablePage page(std::move(handle.value()));
+            const auto live = page.live_record_count();
+            if (seen + live <= row_index) {
+                seen += live;
+                pid = page.next_page_id();
+                continue;
+            }
+            const auto sc = page.slot_count();
+            for (std::uint32_t slot = 0; slot < sc; ++slot) {
+                storage::RecordID cand(pid, slot);
+                auto rb = page.get(cand);
+                if (!rb) continue;
+                if (seen == row_index) {
+                    found_rid = cand;
+                    break;
+                }
+                ++seen;
+            }
+            break;
+        }
     }
-    auto& record_id = table.storage_record_ids[row_index];
-    if (!record_id.is_valid()) {
+    if (!found_rid.is_valid()) {
         auto inserted = append_table_record(state, table, encoded.value());
         if (!inserted) return inserted.error();
-        record_id = inserted.value();
+        if (!table.paged_only && row_index < table.storage_record_ids.size()) {
+            table.storage_record_ids[row_index] = inserted.value();
+        }
         table.page_cache_current = true;
         return {};
     }
 
     nemo::Result<void> updated;
     {
-        auto handle = state.buffer_pool->fetch_page(record_id.page_id());
+        auto handle = state.buffer_pool->fetch_page(found_rid.page_id());
         if (!handle) return handle.error();
         storage::TablePage page(std::move(handle.value()));
-        updated = page.update(record_id, encoded.value());
+        updated = page.update(found_rid, encoded.value());
     }
     if (updated) {
         table.page_cache_current = true;
@@ -929,25 +1236,173 @@ nemo::Result<void> update_page_row(
     }
     if (updated.error() != nemo::Status::InternalError) return updated.error();
 
-    const auto old_record_id = record_id;
+    const auto old_record_id = found_rid;
     auto inserted = append_table_record(state, table, encoded.value());
     if (!inserted) return inserted.error();
     auto erased = erase_record(state, old_record_id);
     if (!erased) return erased.error();
-    record_id = inserted.value();
+    if (!table.paged_only && row_index < table.storage_record_ids.size()) {
+        table.storage_record_ids[row_index] = inserted.value();
+    }
     table.page_cache_current = true;
     return {};
 }
 
 nemo::Result<void> erase_page_row(
     SharedDatabaseState& state, TableData& table, std::size_t row_index) {
-    if (row_index >= table.storage_record_ids.size()) return {};
-    auto& record_id = table.storage_record_ids[row_index];
-    auto result = erase_record(state, record_id);
-    if (!result) return result;
-    record_id = storage::RecordID{};
-    table.page_cache_current = true;
+    if (!table.paged_only) {
+        if (row_index >= table.storage_record_ids.size()) return {};
+        auto& record_id = table.storage_record_ids[row_index];
+        auto result = erase_record(state, record_id);
+        if (!result) return result;
+        record_id = storage::RecordID{};
+        table.page_cache_current = true;
+        return {};
+    }
+    if (state.buffer_pool == nullptr || !table.storage_root_page.is_valid()) return {};
+    std::size_t seen = 0;
+    for (PageID pid = table.storage_root_page; pid.is_valid();) {
+        storage::RecordID target_rid;
+        PageID next_pid{};
+        {
+            auto handle = state.buffer_pool->fetch_page(pid);
+            if (!handle) return handle.error();
+            storage::TablePage page(std::move(handle.value()));
+            const auto live = page.live_record_count();
+            if (seen + live <= row_index) {
+                seen += live;
+                pid = page.next_page_id();
+                continue;
+            }
+            const auto sc = page.slot_count();
+            for (std::uint32_t slot = 0; slot < sc; ++slot) {
+                storage::RecordID cand(pid, slot);
+                if (!page.get(cand)) continue;
+                if (seen == row_index) {
+                    target_rid = cand;
+                    break;
+                }
+                ++seen;
+            }
+            next_pid = page.next_page_id();
+        }
+        if (target_rid.is_valid()) {
+            auto erased = erase_record(state, target_rid);
+            if (!erased) return erased.error();
+            table.page_cache_current = true;
+            return {};
+        }
+        pid = next_pid;
+    }
     return {};
+}
+
+namespace {
+
+nemo::Result<void> write_metadata_and_catalog_chain(SharedDatabaseState& state, bool flush_all_pages) {
+    auto& disk = *state.disk_manager;
+    auto& pool = *state.buffer_pool;
+    auto catalog_result = persist_catalog(state, &pool);
+    if (!catalog_result) return catalog_result;
+
+    Writer writer;
+    if (!serialize_state(state, writer) || writer.data().size() > MAX_STATE_SIZE) {
+        return nemo::Status::InvalidArgument;
+    }
+    PageID root = disk.get_database_header().metadata_root_page;
+    if (root.value() == 0) {
+        auto allocated = pool.allocate_page();
+        if (!allocated) return allocated.error();
+        root = allocated.value().get().id();
+        disk.set_metadata_root_page(root);
+    }
+
+    std::vector<PageID> pages;
+    if (!read_chain(&pool, root, pages)) {
+        auto root_handle = pool.fetch_page(root);
+        if (!root_handle) return root_handle.error();
+        const auto root_header = root_handle.value().get().read_header();
+        if (root_header.page_type != storage::PageType::Invalid) {
+            return nemo::Status::Corruption;
+        }
+        pages.push_back(root);
+    }
+
+    auto root_handle = pool.fetch_page(root);
+    if (!root_handle) return root_handle.error();
+    const auto payload_size = root_handle.value().get().payload_span().size();
+    if (payload_size <= PAGE_LINK_SIZE) return nemo::Status::InvalidState;
+    const auto chunk_capacity = payload_size - PAGE_LINK_SIZE;
+    const auto& bytes = writer.data();
+    const auto needed_pages = std::max<std::size_t>(
+        1, (bytes.size() + chunk_capacity - 1) / chunk_capacity);
+    while (pages.size() < needed_pages) {
+        auto allocated = pool.allocate_page();
+        if (!allocated) return allocated.error();
+        pages.push_back(allocated.value().get().id());
+    }
+
+    std::size_t offset = 0;
+    for (std::size_t i = 0; i < needed_pages; ++i) {
+        auto handle = pool.fetch_page(pages[i]);
+        if (!handle) return handle.error();
+        auto& page = handle.value().get_mut();
+        auto header = page.read_header();
+        header.page_type = storage::PageType::Metadata;
+        header.header_version = 1;
+        auto payload = page.payload_span();
+        const auto chunk_size = std::min(chunk_capacity, bytes.size() - offset);
+        std::copy(PAGE_MAGIC.begin(), PAGE_MAGIC.end(), payload.begin());
+        storage::write_u32_le(payload, 4, static_cast<std::uint32_t>(chunk_size));
+        const PageID next = i + 1 < needed_pages ? pages[i + 1] : PageID{};
+        storage::write_u64_le(payload, 8, next.value());
+        storage::write_u64_le(payload, 16, static_cast<std::uint64_t>(bytes.size()));
+        if (chunk_size != 0) {
+            std::memcpy(payload.data() + PAGE_LINK_SIZE, bytes.data() + offset, chunk_size);
+        }
+        std::fill(payload.begin() + static_cast<std::ptrdiff_t>(PAGE_LINK_SIZE + chunk_size),
+                  payload.end(), std::byte{0});
+        offset += chunk_size;
+        header.payload_size = static_cast<std::uint32_t>(PAGE_LINK_SIZE + chunk_size);
+        page.write_header(header);
+        handle.value().mark_dirty();
+    }
+
+    for (std::size_t i = needed_pages; i < pages.size(); ++i) {
+        auto result = disk.deallocate_page(pages[i]);
+        if (!result) return result;
+    }
+    if (flush_all_pages) {
+        auto flush_result = pool.flush_all();
+        if (!flush_result) return flush_result;
+        return disk.flush();
+    } else {
+        for (const auto pid : pages) {
+            auto f_res = pool.flush_page(pid);
+            if (!f_res) return f_res;
+        }
+        const PageID cat_root = disk.get_database_header().catalog_root_page;
+        if (cat_root.value() != 0 && cat_root.is_valid()) {
+            auto f_res = pool.flush_page(cat_root);
+            if (!f_res) return f_res;
+        }
+        return {};
+    }
+}
+
+} // namespace
+
+nemo::Result<void> persist_metadata_only(SharedDatabaseState& state) {
+    if (state.buffer_pool == nullptr || state.disk_manager == nullptr) {
+        return state.db_path.empty() ? nemo::Result<void>{}
+                                     : nemo::Result<void>{nemo::Status::InvalidState};
+    }
+    try {
+        return write_metadata_and_catalog_chain(state, false);
+    } catch (const std::exception& error) {
+        NEMO_LOG_ERROR("Storage", error.what());
+        return nemo::Status::InvalidArgument;
+    }
 }
 
 nemo::Result<void> persist_pages(SharedDatabaseState& state) {
@@ -960,83 +1415,15 @@ nemo::Result<void> persist_pages(SharedDatabaseState& state) {
         auto& pool = *state.buffer_pool;
         auto old_table_pages = persist_table_rows(state, &pool);
         if (!old_table_pages) return old_table_pages.error();
-        auto catalog_result = persist_catalog(state, &pool);
-        if (!catalog_result) return catalog_result;
-
-        Writer writer;
-        if (!serialize_state(state, writer) || writer.data().size() > MAX_STATE_SIZE) {
-            return nemo::Status::InvalidArgument;
-        }
-        PageID root = disk.get_database_header().metadata_root_page;
-        if (root.value() == 0) {
-            auto allocated = pool.allocate_page();
-            if (!allocated) return allocated.error();
-            root = allocated.value().get().id();
-            disk.set_metadata_root_page(root);
-        }
-
-        std::vector<PageID> pages;
-        if (!read_chain(&pool, root, pages)) {
-            auto root_handle = pool.fetch_page(root);
-            if (!root_handle) return root_handle.error();
-            const auto root_header = root_handle.value().get().read_header();
-            if (root_header.page_type != storage::PageType::Invalid) {
-                return nemo::Status::Corruption;
-            }
-            pages.push_back(root);
-        }
-
-        auto root_handle = pool.fetch_page(root);
-        if (!root_handle) return root_handle.error();
-        const auto payload_size = root_handle.value().get().payload_span().size();
-        if (payload_size <= PAGE_LINK_SIZE) return nemo::Status::InvalidState;
-        const auto chunk_capacity = payload_size - PAGE_LINK_SIZE;
-        const auto& bytes = writer.data();
-        const auto needed_pages = std::max<std::size_t>(
-            1, (bytes.size() + chunk_capacity - 1) / chunk_capacity);
-        while (pages.size() < needed_pages) {
-            auto allocated = pool.allocate_page();
-            if (!allocated) return allocated.error();
-            pages.push_back(allocated.value().get().id());
-        }
-
-        std::size_t offset = 0;
-        for (std::size_t i = 0; i < needed_pages; ++i) {
-            auto handle = pool.fetch_page(pages[i]);
-            if (!handle) return handle.error();
-            auto& page = handle.value().get_mut();
-            auto header = page.read_header();
-            header.page_type = storage::PageType::Metadata;
-            header.header_version = 1;
-            auto payload = page.payload_span();
-            const auto chunk_size = std::min(chunk_capacity, bytes.size() - offset);
-            std::copy(PAGE_MAGIC.begin(), PAGE_MAGIC.end(), payload.begin());
-            storage::write_u32_le(payload, 4, static_cast<std::uint32_t>(chunk_size));
-            const PageID next = i + 1 < needed_pages ? pages[i + 1] : PageID{};
-            storage::write_u64_le(payload, 8, next.value());
-            storage::write_u64_le(payload, 16, static_cast<std::uint64_t>(bytes.size()));
-            if (chunk_size != 0) {
-                std::memcpy(payload.data() + PAGE_LINK_SIZE, bytes.data() + offset, chunk_size);
-            }
-            std::fill(payload.begin() + static_cast<std::ptrdiff_t>(PAGE_LINK_SIZE + chunk_size),
-                      payload.end(), std::byte{0});
-            offset += chunk_size;
-            header.payload_size = static_cast<std::uint32_t>(PAGE_LINK_SIZE + chunk_size);
-            page.write_header(header);
-            handle.value().mark_dirty();
-        }
-
-        for (std::size_t i = needed_pages; i < pages.size(); ++i) {
-            auto result = disk.deallocate_page(pages[i]);
-            if (!result) return result;
-        }
-        auto flush_result = pool.flush_all();
-        if (!flush_result) return flush_result;
-        flush_result = disk.flush();
-        if (!flush_result) return flush_result;
+        auto res = write_metadata_and_catalog_chain(state, true);
+        if (!res) return res;
         for (const auto page_id : old_table_pages.value()) {
             auto deallocate_result = disk.deallocate_page(page_id);
             if (!deallocate_result) return deallocate_result;
+        }
+        if (state.wal_manager) {
+            state.last_persisted_lsn.store(
+                state.wal_manager->get_flushed_lsn().value(), std::memory_order_release);
         }
         return disk.flush();
     } catch (const std::exception& error) {
@@ -1081,11 +1468,12 @@ nemo::Result<void> load_pages(SharedDatabaseState& state) {
         }
         if (expected_size == 0 || bytes.size() != expected_size) return nemo::Status::Corruption;
 
+        std::uint64_t persisted_lsn = 0;
         std::unordered_map<std::string, std::shared_ptr<Sequence>> sequences;
         std::unordered_map<std::string, std::shared_ptr<TableData>> tables;
         std::unordered_map<std::string, std::string> views;
         std::unordered_map<std::string, std::shared_ptr<InMemoryIndex>> indexes;
-        if (!load_state_bytes(bytes, sequences, tables, views, indexes)) {
+        if (!load_state_bytes(bytes, persisted_lsn, sequences, tables, views, indexes)) {
             NEMO_LOG_ERROR("Storage", "Invalid SQL-state metadata payload");
             return nemo::Status::Corruption;
         }
@@ -1124,18 +1512,33 @@ nemo::Result<void> load_pages(SharedDatabaseState& state) {
         }
 
         for (const auto& [_, table] : tables) {
-            storage::TupleLayout layout;
-            for (const auto& column : table->columns) {
-                const auto type = static_cast<types::TypeID>(column.type);
-                if (type >= types::TypeID::Invalid) return nemo::Status::Corruption;
-                layout.add_column(type);
+            table->ensure_layout();
+            if (table->paged_only) {
+                if (table->storage_root_page.is_valid() && table->storage_root_page.value() != 0) {
+                    if (!collect_table_pages(state.buffer_pool, table->storage_root_page, table->page_ids)) {
+                        return nemo::Status::Corruption;
+                    }
+                    if (!table->page_ids.empty()) {
+                        table->storage_tail_page = table->page_ids.back();
+                    }
+                }
+                table->page_cache_current = true;
+                continue;
             }
+
+            const auto& layout = *table->cached_layout;
+            std::unordered_set<std::uint64_t> seen_pages;
+            table->sample_rows.reserve(table->storage_record_ids.size());
+            table->row_flags.reserve(table->storage_record_ids.size());
             for (const auto& record_id : table->storage_record_ids) {
                 auto handle = state.buffer_pool->fetch_page(record_id.page_id());
                 if (!handle) return handle.error();
                 if (handle.value().get().read_header().page_type != storage::PageType::Table) {
                     NEMO_LOG_ERROR("Storage", "SQL row identifier refers to a non-table page");
                     return nemo::Status::Corruption;
+                }
+                if (seen_pages.insert(record_id.page_id().value()).second) {
+                    table->page_ids.push_back(record_id.page_id());
                 }
                 storage::TablePage page(std::move(handle.value()));
                 auto record_bytes = page.get(record_id);
@@ -1151,14 +1554,20 @@ nemo::Result<void> load_pages(SharedDatabaseState& state) {
                 table->sample_rows.push_back(record.fields());
                 table->row_flags.push_back(0x01);
             }
+            if (!table->page_ids.empty() && !table->storage_tail_page.is_valid()) {
+                table->storage_tail_page = table->page_ids.back();
+            }
             table->total_rows = table->sample_rows.size();
+            table->page_cache_current = true;
         }
 
         for (const auto& [_, index] : indexes) {
             const auto table = tables.find(index->table_name);
             if (table == tables.end()) return nemo::Status::Corruption;
             std::shared_lock table_lock(table->second->mutex);
-            index->rebuild(*table->second);
+            if (!table->second->paged_only) {
+                index->rebuild(*table->second);
+            }
         }
 
         std::unique_lock lock(state.db_mutex);
@@ -1170,11 +1579,348 @@ nemo::Result<void> load_pages(SharedDatabaseState& state) {
         for (const auto& [name, _] : state.indexes) {
             state.secondary_indexes.insert(name);
         }
+        state.last_persisted_lsn.store(persisted_lsn, std::memory_order_release);
         return {};
     } catch (const std::exception& error) {
         NEMO_LOG_ERROR("Storage", error.what());
         return nemo::Status::Corruption;
     }
+}
+
+nemo::Result<std::optional<std::vector<types::Value>>> fetch_paged_row(
+    SharedDatabaseState& state, const TableData& table, std::size_t row_index) {
+    if (state.buffer_pool == nullptr) return std::optional<std::vector<types::Value>>{};
+    if (!table.paged_only && row_index < table.sample_rows.size()) {
+        return std::optional<std::vector<types::Value>>(table.sample_rows[row_index]);
+    }
+    if (row_index < table.storage_record_ids.size()) {
+        const auto rid = table.storage_record_ids[row_index];
+        if (!rid.is_valid()) return std::optional<std::vector<types::Value>>{};
+        auto handle = state.buffer_pool->fetch_page(rid.page_id());
+        if (!handle) return handle.error();
+        storage::TablePage page(std::move(handle.value()));
+        auto rb = page.get(rid);
+        if (!rb) return std::optional<std::vector<types::Value>>{};
+        const_cast<TableData&>(table).ensure_layout();
+        auto rec = storage::RecordDeserializer::deserialize(rb.value(), *table.cached_layout);
+        return std::optional<std::vector<types::Value>>(rec.fields());
+    }
+    // Fallback: scan page chain up to row_index live rows
+    const_cast<TableData&>(table).ensure_layout();
+    std::size_t seen = 0;
+    for (PageID pid = table.storage_root_page; pid.is_valid();) {
+        auto handle = state.buffer_pool->fetch_page(pid);
+        if (!handle) return handle.error();
+        storage::TablePage page(std::move(handle.value()));
+        const auto live = page.live_record_count();
+        if (seen + live <= row_index) {
+            seen += live;
+            pid = page.next_page_id();
+            continue;
+        }
+        const auto sc = page.slot_count();
+        for (std::uint32_t slot = 0; slot < sc; ++slot) {
+            auto rb = page.get(storage::RecordID(pid, slot));
+            if (!rb) continue;
+            if (seen == row_index) {
+                auto rec = storage::RecordDeserializer::deserialize(rb.value(), *table.cached_layout);
+                return std::optional<std::vector<types::Value>>(rec.fields());
+            }
+            ++seen;
+        }
+        pid = page.next_page_id();
+    }
+    return std::optional<std::vector<types::Value>>{};
+}
+
+nemo::Result<void> scan_paged_raw(
+    SharedDatabaseState& state, const TableData& table,
+    const std::function<bool(PageID page_id, std::uint32_t slot_id, std::size_t row_index, std::span<const std::byte> bytes)>& callback) {
+    if (state.buffer_pool == nullptr || !table.storage_root_page.is_valid()) return {};
+    std::size_t row_idx = 0;
+    for (PageID pid = table.storage_root_page; pid.is_valid();) {
+        auto handle = state.buffer_pool->fetch_page(pid);
+        if (!handle) return handle.error();
+        storage::TablePage page(std::move(handle.value()));
+        const auto sc = page.slot_count();
+        const PageID next = page.next_page_id();
+        std::span<const std::byte> rb;
+        for (std::uint32_t slot = 0; slot < sc; ++slot) {
+            if (!page.get_slot_if_live(slot, rb)) continue;
+            if (!callback(pid, slot, row_idx++, rb)) return {};
+        }
+        pid = next;
+    }
+    return {};
+}
+
+nemo::Result<std::size_t> mutate_paged_raw(
+    SharedDatabaseState& state, TableData& table,
+    const std::function<int(PageID page_id, std::uint32_t slot_id, std::size_t row_index, std::span<std::byte> bytes, bool& dirty_out)>& callback) {
+    if (state.buffer_pool == nullptr || !table.storage_root_page.is_valid()) return std::size_t{0};
+    std::size_t row_idx = 0;
+    std::size_t mutated = 0;
+    for (PageID pid = table.storage_root_page; pid.is_valid();) {
+        auto handle = state.buffer_pool->fetch_page(pid);
+        if (!handle) return handle.error();
+        storage::TablePage page(std::move(handle.value()));
+        const auto sc = page.slot_count();
+        const PageID next = page.next_page_id();
+        bool page_dirty = false;
+        std::span<std::byte> rb;
+        for (std::uint32_t slot = 0; slot < sc; ++slot) {
+            if (!page.get_slot_mutable_if_live(slot, rb)) continue;
+            bool row_dirty = false;
+            const int action = callback(pid, slot, row_idx++, rb, row_dirty);
+            if (action == 1) {
+                if (row_dirty) page_dirty = true;
+                ++mutated;
+            } else if (action == 2) {
+                if (page.erase_slot_if_live(slot)) {
+                    page_dirty = true;
+                    ++mutated;
+                }
+            } else if (action < 0) {
+                if (page_dirty) {
+                    page.mark_dirty();
+                    table.page_cache_current = true;
+                }
+                return mutated;
+            }
+        }
+        if (page_dirty) {
+            page.mark_dirty();
+            table.page_cache_current = true;
+        }
+        pid = next;
+    }
+    return mutated;
+}
+
+nemo::Result<void> scan_paged_rows(
+    SharedDatabaseState& state, const TableData& table,
+    std::size_t max_rows,
+    const std::function<bool(std::size_t row_index, const std::vector<types::Value>& row)>& callback) {
+    if (!table.paged_only && !table.sample_rows.empty()) {
+        std::size_t emitted = 0;
+        for (std::size_t i = 0; i < table.sample_rows.size(); ++i) {
+            if (!table.is_row_visible(i)) continue;
+            if (!callback(i, table.sample_rows[i])) break;
+            if (max_rows > 0 && ++emitted >= max_rows) break;
+        }
+        return {};
+    }
+    if (state.buffer_pool == nullptr || !table.storage_root_page.is_valid()) return {};
+    const_cast<TableData&>(table).ensure_layout();
+    const auto& layout = *table.cached_layout;
+    std::size_t row_idx = 0;
+    std::size_t emitted = 0;
+    for (PageID pid = table.storage_root_page; pid.is_valid();) {
+        auto handle = state.buffer_pool->fetch_page(pid);
+        if (!handle) return handle.error();
+        storage::TablePage page(std::move(handle.value()));
+        const auto sc = page.slot_count();
+        const PageID next = page.next_page_id();
+        for (std::uint32_t slot = 0; slot < sc; ++slot) {
+            auto rb = page.get(storage::RecordID(pid, slot));
+            if (!rb) continue;
+            auto rec = storage::RecordDeserializer::deserialize(rb.value(), layout);
+            const bool cont = callback(row_idx++, rec.fields());
+            ++emitted;
+            if (!cont || (max_rows > 0 && emitted >= max_rows)) return {};
+        }
+        pid = next;
+    }
+    return {};
+}
+
+nemo::Result<void> replay_committed_wal(
+    SharedDatabaseState& state, const std::string& wal_dir,
+    std::uint64_t after_lsn) {
+    wal::LogReader reader(wal_dir);
+    if (!reader.initialize() || !reader.seek_to_first()) {
+        return {};
+    }
+
+    std::unordered_set<transaction::TransactionID> committed_txns;
+    while (auto rec_opt = reader.read_next()) {
+        const auto& rec = *rec_opt;
+        if (rec.get_lsn().value() <= after_lsn) continue;
+        if (rec.get_type() == wal::LogRecordType::TxnCommit) {
+            committed_txns.insert(rec.get_txn_id());
+        }
+    }
+    if (committed_txns.empty()) return {};
+
+    if (!reader.seek_to_first()) return {};
+    auto read_u32_p = [](const std::uint8_t* p, std::size_t& off, std::size_t sz, std::uint32_t& out) -> bool {
+        if (off + 4 > sz) return false;
+        std::memcpy(&out, p + off, 4);
+        off += 4;
+        return true;
+    };
+    auto read_u64_p = [](const std::uint8_t* p, std::size_t& off, std::size_t sz, std::uint64_t& out) -> bool {
+        if (off + 8 > sz) return false;
+        std::memcpy(&out, p + off, 8);
+        off += 8;
+        return true;
+    };
+    auto read_bytes_p = [&](const std::uint8_t* p, std::size_t& off, std::size_t sz, std::vector<std::byte>& out) -> bool {
+        std::uint32_t len = 0;
+        if (!read_u32_p(p, off, sz, len) || off + len > sz) return false;
+        out.resize(len);
+        if (len > 0) std::memcpy(out.data(), p + off, len);
+        off += len;
+        return true;
+    };
+    auto read_str_p = [&](const std::uint8_t* p, std::size_t& off, std::size_t sz, std::string& out) -> bool {
+        std::uint32_t len = 0;
+        if (!read_u32_p(p, off, sz, len) || off + len > sz) return false;
+        out.assign(reinterpret_cast<const char*>(p + off), len);
+        off += len;
+        return true;
+    };
+
+    while (auto rec_opt = reader.read_next()) {
+        const auto& rec = *rec_opt;
+        if (rec.get_lsn().value() <= after_lsn) continue;
+        if (!committed_txns.contains(rec.get_txn_id())) continue;
+
+        const auto type = rec.get_type();
+        const auto& payload = rec.get_payload();
+        const std::uint8_t* p = payload.data();
+        const std::size_t sz = payload.size();
+        std::size_t off = 0;
+
+        if (type == wal::LogRecordType::Insert) {
+            std::string tbl_name;
+            std::vector<std::byte> row_bytes;
+            if (!read_str_p(p, off, sz, tbl_name) || !read_bytes_p(p, off, sz, row_bytes)) continue;
+            auto tbl = state.get_table(tbl_name);
+            if (!tbl) continue;
+            std::unique_lock lk(tbl->mutex);
+            tbl->ensure_layout();
+            auto record = storage::RecordDeserializer::deserialize(row_bytes, *tbl->cached_layout);
+            auto rid = append_table_record(state, *tbl, row_bytes);
+            if (!rid) return rid.error();
+            if (tbl->autoincrement_col_idx < record.field_count() && !tbl->autoincrement_seq_name.empty()) {
+                auto seq = state.get_sequence(tbl->autoincrement_seq_name);
+                if (seq) {
+                    const auto& idv = record.field(tbl->autoincrement_col_idx);
+                    if (idv.type() == types::TypeID::BigInt) seq->advance_at_least(idv.get<std::int64_t>());
+                    else if (idv.type() == types::TypeID::Integer) seq->advance_at_least(idv.get<std::int32_t>());
+                }
+            }
+            if (!tbl->paged_only) {
+                const auto row_idx = tbl->push_row(record.fields(), true);
+                tbl->storage_record_ids[row_idx] = rid.value();
+                state.index_on_insert(tbl->lower_name, row_idx, tbl->sample_rows[row_idx]);
+                tbl->transition_to_paged_only_if_needed();
+            } else {
+                tbl->total_rows++;
+            }
+            tbl->page_cache_current = true;
+        } else if (type == wal::LogRecordType::TablePageImage) {
+            std::string tbl_name;
+            std::uint64_t pid_raw = 0;
+            std::uint32_t live_count = 0;
+            std::vector<std::byte> page_bytes;
+            if (!read_str_p(p, off, sz, tbl_name) ||
+                !read_u64_p(p, off, sz, pid_raw) ||
+                !read_u32_p(p, off, sz, live_count) ||
+                !read_bytes_p(p, off, sz, page_bytes)) continue;
+            auto tbl = state.get_table(tbl_name);
+            if (!tbl || !state.buffer_pool || page_bytes.empty()) continue;
+            const PageID pid(pid_raw);
+            auto wr = state.buffer_pool->write_recovery_page(pid, page_bytes);
+            if (!wr) return wr.error();
+            std::unique_lock lk(tbl->mutex);
+            tbl->paged_only = true;
+            if (!tbl->storage_root_page.is_valid() || tbl->storage_root_page.value() == 0) {
+                tbl->storage_root_page = pid;
+            }
+            if (tbl->page_ids.empty() || tbl->page_ids.back() != pid) {
+                tbl->page_ids.push_back(pid);
+            }
+            tbl->storage_tail_page = pid;
+            tbl->total_rows += live_count;
+            tbl->page_cache_current = true;
+        } else if (type == wal::LogRecordType::InsertBatch) {
+            std::string tbl_name;
+            std::uint32_t count = 0;
+            if (!read_str_p(p, off, sz, tbl_name) || !read_u32_p(p, off, sz, count)) continue;
+            auto tbl = state.get_table(tbl_name);
+            if (!tbl) continue;
+            std::vector<std::vector<std::byte>> batch(count);
+            for (std::uint32_t bi = 0; bi < count; ++bi) {
+                if (!read_bytes_p(p, off, sz, batch[bi])) { batch.resize(bi); break; }
+            }
+            std::unique_lock lk(tbl->mutex);
+            tbl->ensure_layout();
+            std::vector<storage::RecordID> rids;
+            auto ins_res = insert_serialized_page_batch(state, *tbl, batch, rids);
+            if (!ins_res) return ins_res.error();
+            for (std::size_t bi = 0; bi < batch.size(); ++bi) {
+                auto record = storage::RecordDeserializer::deserialize(batch[bi], *tbl->cached_layout);
+                if (!tbl->paged_only) {
+                    const auto row_idx = tbl->push_row(record.fields(), true);
+                    tbl->storage_record_ids[row_idx] = rids[bi];
+                    state.index_on_insert(tbl->lower_name, row_idx, tbl->sample_rows[row_idx]);
+                    tbl->transition_to_paged_only_if_needed();
+                } else {
+                    tbl->total_rows++;
+                }
+            }
+            tbl->page_cache_current = true;
+        } else if (type == wal::LogRecordType::Update) {
+            std::string tbl_name;
+            std::uint64_t row_idx = 0;
+            std::vector<std::byte> row_bytes;
+            if (!read_str_p(p, off, sz, tbl_name) ||
+                !read_u64_p(p, off, sz, row_idx) ||
+                !read_bytes_p(p, off, sz, row_bytes)) continue;
+            auto tbl = state.get_table(tbl_name);
+            if (!tbl) continue;
+            std::unique_lock lk(tbl->mutex);
+            tbl->ensure_layout();
+            auto record = storage::RecordDeserializer::deserialize(row_bytes, *tbl->cached_layout);
+            auto upd = update_page_row(state, *tbl, static_cast<std::size_t>(row_idx), record.fields());
+            if (!upd) return upd.error();
+            if (!tbl->paged_only && row_idx < tbl->sample_rows.size()) {
+                tbl->sample_rows[row_idx] = record.fields();
+            }
+        } else if (type == wal::LogRecordType::Delete) {
+            std::string tbl_name;
+            if (!read_str_p(p, off, sz, tbl_name) || off >= sz) continue;
+            const std::uint8_t mode = p[off++];
+            auto tbl = state.get_table(tbl_name);
+            if (!tbl) continue;
+            std::unique_lock lk(tbl->mutex);
+            if (mode == 0) {
+                for (std::size_t ri = 0; ri < tbl->storage_record_ids.size(); ++ri) {
+                    (void)erase_page_row(state, *tbl, ri);
+                }
+                tbl->sample_rows.clear();
+                tbl->row_flags.clear();
+                tbl->storage_record_ids.clear();
+                tbl->total_rows = 0;
+            } else if (mode == 1) {
+                std::uint32_t cnt = 0;
+                if (!read_u32_p(p, off, sz, cnt)) continue;
+                for (std::uint32_t k = 0; k < cnt; ++k) {
+                    std::uint64_t ri = 0;
+                    if (!read_u64_p(p, off, sz, ri)) break;
+                    (void)erase_page_row(state, *tbl, static_cast<std::size_t>(ri));
+                    if (ri < tbl->row_flags.size()) {
+                        std::atomic_ref<uint8_t>(tbl->row_flags[ri]).fetch_or(0x02, std::memory_order_release);
+                    }
+                    if (!tbl->paged_only && ri < tbl->sample_rows.size()) tbl->sample_rows[ri].clear();
+                    if (tbl->total_rows > 0) tbl->total_rows--;
+                }
+            }
+        }
+    }
+    return {};
 }
 
 } // namespace nemo::api::state_storage

@@ -5,6 +5,7 @@ namespace nemo::api {
 
 class PreparedStatementImpl {
 public:
+    Connection* connection{nullptr};
     std::string sql;
     std::vector<types::Value> params;
 };
@@ -31,11 +32,22 @@ nemo::Result<void> PreparedStatement::bind(std::string_view /*name*/, const type
 }
 
 nemo::Result<api::Result> PreparedStatement::execute() {
-    return create_result(0, false);
+    if (!m_impl || !m_impl->connection) {
+        return create_result(0, false);
+    }
+    return m_impl->connection->execute(m_impl->sql, m_impl->params);
 }
 
-PreparedStatement create_prepared_statement(std::string sql) {
+nemo::Result<api::Result> PreparedStatement::execute_with(std::span<const types::Value> parameters) {
+    if (!m_impl || !m_impl->connection) {
+        return create_result(0, false);
+    }
+    return m_impl->connection->execute(m_impl->sql, parameters);
+}
+
+PreparedStatement create_prepared_statement(std::string sql, Connection* connection) {
     auto impl = std::make_unique<PreparedStatementImpl>();
+    impl->connection = connection;
     impl->sql = std::move(sql);
     return PreparedStatement(std::move(impl));
 }

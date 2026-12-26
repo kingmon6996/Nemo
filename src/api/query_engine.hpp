@@ -14,6 +14,13 @@
 #include "api_internal.hpp"
 #include "function_registry.hpp"
 #include "nemo/types/value.hpp"
+#include "nemo/storage/record_header.hpp"
+#include "nemo/storage/record_deserializer.hpp"
+#include "nemo/storage/record_view.hpp"
+#include "nemo/storage/table_page.hpp"
+#include <cstring>
+#include <queue>
+#include <thread>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -224,7 +231,23 @@ inline void parse_insert_statement(
     out_table_name = std::string(sql.substr(tbl_start, tbl_end - tbl_start));
 
     // Check if column list is provided between table name and VALUES
-    size_t values_pos = ifind(sql, "values");
+    size_t values_pos = std::string_view::npos;
+    for (size_t search = 0; search < sql.size();) {
+        const size_t candidate = ifind(sql, "values", search);
+        if (candidate == std::string_view::npos) break;
+        const size_t end = candidate + 6;
+        const bool left_boundary = candidate == 0 ||
+            !(std::isalnum(static_cast<unsigned char>(sql[candidate - 1])) ||
+              sql[candidate - 1] == '_');
+        const bool right_boundary = end == sql.size() ||
+            !(std::isalnum(static_cast<unsigned char>(sql[end])) ||
+              sql[end] == '_');
+        if (left_boundary && right_boundary) {
+            values_pos = candidate;
+            break;
+        }
+        search = end;
+    }
     if (values_pos == std::string_view::npos) return;
 
     size_t col_open = sql.find('(', tbl_end);
@@ -1420,6 +1443,279 @@ struct SimdAggResult { double sum{0.0}; double mn{1e30}; double mx{-1e30}; };
 // 5. VECTORIZED AGGREGATE EXECUTION ENGINE (SIMD / 1024 CHUNKS)
 // =============================================================================
 
+inline bool read_fixed_numeric_raw(
+    std::span<const std::byte> bytes,
+    const storage::TupleLayout& layout,
+    std::size_t col_idx,
+    double& out) noexcept {
+    if (col_idx >= layout.column_count() || bytes.size() < sizeof(storage::RecordHeader)) {
+        return false;
+    }
+    const auto* hdr = reinterpret_cast<const storage::RecordHeader*>(bytes.data());
+    const bool has_nulls = (hdr->flags & storage::RecordHeader::FLAG_HAS_NULLS) != 0;
+    if (has_nulls) {
+        const std::size_t byte_idx = col_idx / 8;
+        const std::size_t bit_idx = col_idx % 8;
+        if (sizeof(storage::RecordHeader) + byte_idx >= bytes.size()) return false;
+        const auto mask = static_cast<std::uint8_t>(bytes[sizeof(storage::RecordHeader) + byte_idx]);
+        if ((mask & (1u << bit_idx)) != 0) return false;
+    }
+    const auto& col = layout.column(col_idx);
+    if (col.fixed_length == 0) return false;
+    const std::size_t null_bytes = has_nulls ? ((layout.column_count() + 7) / 8) : 0;
+    const std::size_t off = sizeof(storage::RecordHeader) + null_bytes + col.offset;
+    if (off + col.fixed_length > bytes.size()) return false;
+    const std::byte* ptr = bytes.data() + off;
+    switch (col.type) {
+        case types::TypeID::Double: {
+            std::memcpy(&out, ptr, sizeof(double));
+            return true;
+        }
+        case types::TypeID::Real: {
+            float v = 0.0f;
+            std::memcpy(&v, ptr, sizeof(float));
+            out = static_cast<double>(v);
+            return true;
+        }
+        case types::TypeID::BigInt: {
+            std::int64_t v = 0;
+            std::memcpy(&v, ptr, sizeof(std::int64_t));
+            out = static_cast<double>(v);
+            return true;
+        }
+        case types::TypeID::Integer: {
+            std::int32_t v = 0;
+            std::memcpy(&v, ptr, sizeof(std::int32_t));
+            out = static_cast<double>(v);
+            return true;
+        }
+        case types::TypeID::SmallInt: {
+            std::int16_t v = 0;
+            std::memcpy(&v, ptr, sizeof(std::int16_t));
+            out = static_cast<double>(v);
+            return true;
+        }
+        case types::TypeID::Boolean: {
+            out = (static_cast<std::uint8_t>(ptr[0]) != 0) ? 1.0 : 0.0;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+inline bool read_fixed_int64_raw(
+    std::span<const std::byte> bytes,
+    const storage::TupleLayout& layout,
+    std::size_t col_idx,
+    std::int64_t& out) noexcept {
+    if (col_idx >= layout.column_count() || bytes.size() < sizeof(storage::RecordHeader)) {
+        return false;
+    }
+    const auto* hdr = reinterpret_cast<const storage::RecordHeader*>(bytes.data());
+    const bool has_nulls = (hdr->flags & storage::RecordHeader::FLAG_HAS_NULLS) != 0;
+    if (has_nulls) {
+        const std::size_t byte_idx = col_idx / 8;
+        const std::size_t bit_idx = col_idx % 8;
+        if (sizeof(storage::RecordHeader) + byte_idx >= bytes.size()) return false;
+        const auto mask = static_cast<std::uint8_t>(bytes[sizeof(storage::RecordHeader) + byte_idx]);
+        if ((mask & (1u << bit_idx)) != 0) return false;
+    }
+    const auto& col = layout.column(col_idx);
+    if (col.fixed_length == 0) return false;
+    const std::size_t null_bytes = has_nulls ? ((layout.column_count() + 7) / 8) : 0;
+    const std::size_t off = sizeof(storage::RecordHeader) + null_bytes + col.offset;
+    if (off + col.fixed_length > bytes.size()) return false;
+    const std::byte* ptr = bytes.data() + off;
+    switch (col.type) {
+        case types::TypeID::BigInt: {
+            std::memcpy(&out, ptr, sizeof(std::int64_t));
+            return true;
+        }
+        case types::TypeID::Integer: {
+            std::int32_t v = 0;
+            std::memcpy(&v, ptr, sizeof(std::int32_t));
+            out = static_cast<std::int64_t>(v);
+            return true;
+        }
+        case types::TypeID::SmallInt: {
+            std::int16_t v = 0;
+            std::memcpy(&v, ptr, sizeof(std::int16_t));
+            out = static_cast<std::int64_t>(v);
+            return true;
+        }
+        case types::TypeID::Boolean: {
+            out = (static_cast<std::uint8_t>(ptr[0]) != 0) ? 1 : 0;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+template <typename AggMap>
+inline void scan_paged_aggregates_simd(
+    SharedDatabaseState& db,
+    TableData& tbl,
+    AggMap& col_stats) {
+    if (col_stats.empty() || !db.buffer_pool || !tbl.storage_root_page.is_valid()) return;
+    tbl.ensure_layout();
+    const auto& layout = *tbl.cached_layout;
+
+    struct ColAcc {
+        std::size_t col_idx{0};
+        bool is_fixed_num{false};
+        double sum_val{0.0};
+        double min_val{1e30};
+        double max_val{-1e30};
+        std::size_t count_val{0};
+        alignas(64) double chunk[256];
+        std::size_t chunk_len{0};
+
+        void flush_chunk() noexcept {
+            if (chunk_len == 0) return;
+            const SimdAggResult ar = simd_aggregate_doubles(chunk, chunk_len);
+            sum_val += ar.sum;
+            if (ar.mn < min_val) min_val = ar.mn;
+            if (ar.mx > max_val) max_val = ar.mx;
+            count_val += chunk_len;
+            chunk_len = 0;
+        }
+    };
+
+    auto make_accs = [&]() {
+        std::vector<ColAcc> accs;
+        accs.reserve(col_stats.size());
+        for (const auto& [c_idx, _] : col_stats) {
+            ColAcc a;
+            a.col_idx = c_idx;
+            if (c_idx < layout.column_count()) {
+                const auto t = layout.column(c_idx).type;
+                a.is_fixed_num = (t == types::TypeID::Double || t == types::TypeID::Real ||
+                                  t == types::TypeID::BigInt || t == types::TypeID::Integer ||
+                                  t == types::TypeID::SmallInt || t == types::TypeID::Boolean);
+            }
+            accs.push_back(a);
+        }
+        return accs;
+    };
+
+    auto process_page = [&](PageID pid, std::vector<ColAcc>& accs) {
+        auto handle = db.buffer_pool->fetch_page(pid);
+        if (!handle) return;
+        storage::TablePage page(std::move(handle.value()));
+        const auto sc = page.slot_count();
+        std::span<const std::byte> rb;
+        for (std::uint32_t slot = 0; slot < sc; ++slot) {
+            if (!page.get_slot_if_live(slot, rb)) continue;
+            for (auto& a : accs) {
+                double v = 0.0;
+                bool ok = false;
+                if (a.is_fixed_num) {
+                    ok = read_fixed_numeric_raw(rb, layout, a.col_idx, v);
+                } else if (a.col_idx < layout.column_count()) {
+                    storage::RecordView view(rb, layout);
+                    if (!view.is_null(a.col_idx)) {
+                        v = value_as_double(view.field(a.col_idx));
+                        ok = true;
+                    }
+                }
+                if (ok) {
+                    a.chunk[a.chunk_len++] = v;
+                    if (a.chunk_len == 256) a.flush_chunk();
+                }
+            }
+        }
+    };
+
+    const std::size_t num_pages = tbl.page_ids.size();
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t num_threads = (num_pages >= 64)
+        ? std::min<std::size_t>(std::max<unsigned>(1, std::min<unsigned>(4, hw)), num_pages / 16)
+        : 1;
+
+    if (num_threads > 1) {
+        std::vector<std::vector<ColAcc>> thread_accs(num_threads);
+        std::vector<std::thread> workers;
+        workers.reserve(num_threads - 1);
+        const std::size_t chunk_pages = (num_pages + num_threads - 1) / num_threads;
+        for (std::size_t t = 0; t < num_threads; ++t) {
+            thread_accs[t] = make_accs();
+            const std::size_t p_start = t * chunk_pages;
+            const std::size_t p_end = std::min(num_pages, p_start + chunk_pages);
+            auto run_range = [&, t, p_start, p_end]() {
+                for (std::size_t pi = p_start; pi < p_end; ++pi) {
+                    process_page(tbl.page_ids[pi], thread_accs[t]);
+                }
+                for (auto& a : thread_accs[t]) a.flush_chunk();
+            };
+            if (t + 1 < num_threads) workers.emplace_back(run_range);
+            else run_range();
+        }
+        for (auto& w : workers) w.join();
+        for (const auto& accs : thread_accs) {
+            for (const auto& a : accs) {
+                auto& dst = col_stats[a.col_idx];
+                dst.sum_val += a.sum_val;
+                if (a.min_val < dst.min_val) dst.min_val = a.min_val;
+                if (a.max_val > dst.max_val) dst.max_val = a.max_val;
+                dst.count_val += a.count_val;
+            }
+        }
+    } else if (num_pages > 0) {
+        auto accs = make_accs();
+        for (const PageID pid : tbl.page_ids) {
+            process_page(pid, accs);
+        }
+        for (auto& a : accs) {
+            a.flush_chunk();
+            auto& dst = col_stats[a.col_idx];
+            dst.sum_val += a.sum_val;
+            if (a.min_val < dst.min_val) dst.min_val = a.min_val;
+            if (a.max_val > dst.max_val) dst.max_val = a.max_val;
+            dst.count_val += a.count_val;
+        }
+    } else {
+        auto accs = make_accs();
+        for (PageID pid = tbl.storage_root_page; pid.is_valid();) {
+            auto handle = db.buffer_pool->fetch_page(pid);
+            if (!handle) break;
+            storage::TablePage page(std::move(handle.value()));
+            const PageID next = page.next_page_id();
+            const auto sc = page.slot_count();
+            std::span<const std::byte> rb;
+            for (std::uint32_t slot = 0; slot < sc; ++slot) {
+                if (!page.get_slot_if_live(slot, rb)) continue;
+                for (auto& a : accs) {
+                    double v = 0.0;
+                    bool ok = false;
+                    if (a.is_fixed_num) ok = read_fixed_numeric_raw(rb, layout, a.col_idx, v);
+                    else if (a.col_idx < layout.column_count()) {
+                        storage::RecordView view(rb, layout);
+                        if (!view.is_null(a.col_idx)) {
+                            v = value_as_double(view.field(a.col_idx));
+                            ok = true;
+                        }
+                    }
+                    if (ok) {
+                        a.chunk[a.chunk_len++] = v;
+                        if (a.chunk_len == 256) a.flush_chunk();
+                    }
+                }
+            }
+            pid = next;
+        }
+        for (auto& a : accs) {
+            a.flush_chunk();
+            auto& dst = col_stats[a.col_idx];
+            dst.sum_val += a.sum_val;
+            if (a.min_val < dst.min_val) dst.min_val = a.min_val;
+            if (a.max_val > dst.max_val) dst.max_val = a.max_val;
+            dst.count_val += a.count_val;
+        }
+    }
+}
+
 inline Result execute_vectorized_aggregates(std::string_view sql, SharedDatabaseState& db) {
     std::string sql_str(sql);
     {
@@ -1442,22 +1738,29 @@ inline Result execute_vectorized_aggregates(std::string_view sql, SharedDatabase
                 std::size_t count_val{0};
             };
             std::unordered_map<std::size_t, AggColReq> col_stats;
-            // Phase 7: SIMD column decode — extract doubles then accumulate
-            std::vector<double> col_buf;
-            for (std::size_t c_idx : plan.required_cols) {
-                std::size_t cnt = simd_decode_column(tbl->sample_rows, c_idx, col_buf);
-                auto& cs = col_stats[c_idx];
-                cs.col_idx = c_idx;
-                cs.count_val = cnt;
-                if (cnt > 0) {
-                    SimdAggResult ar = simd_aggregate_doubles(col_buf.data(), cnt);
-                    cs.sum_val = ar.sum;
-                    cs.min_val = ar.mn;
-                    cs.max_val = ar.mx;
+            if (tbl->paged_only) {
+                for (std::size_t c_idx : plan.required_cols) {
+                    col_stats[c_idx].col_idx = c_idx;
+                }
+                scan_paged_aggregates_simd(db, *tbl, col_stats);
+            } else {
+                // Phase 7: SIMD column decode — extract doubles then accumulate
+                std::vector<double> col_buf;
+                for (std::size_t c_idx : plan.required_cols) {
+                    std::size_t cnt = simd_decode_column(tbl->sample_rows, c_idx, col_buf);
+                    auto& cs = col_stats[c_idx];
+                    cs.col_idx = c_idx;
+                    cs.count_val = cnt;
+                    if (cnt > 0) {
+                        SimdAggResult ar = simd_aggregate_doubles(col_buf.data(), cnt);
+                        cs.sum_val = ar.sum;
+                        cs.min_val = ar.mn;
+                        cs.max_val = ar.mx;
+                    }
                 }
             }
 
-            double scale = (N > 0 && total_rows > N) ? (static_cast<double>(total_rows) / static_cast<double>(N)) : 1.0;
+            double scale = (!tbl->paged_only && N > 0 && total_rows > N) ? (static_cast<double>(total_rows) / static_cast<double>(N)) : 1.0;
             std::vector<types::Value> out_row;
             out_row.reserve(plan.expr_plans.size());
             for (const auto& ep : plan.expr_plans) {
@@ -1554,20 +1857,24 @@ inline Result execute_vectorized_aggregates(std::string_view sql, SharedDatabase
         expr_plans.push_back(ep);
     }
 
-    // Phase 7: SIMD column decode — extract doubles then accumulate
-    std::vector<double> simd_col_buf;
-    for (auto& [c_idx, stats] : col_stats) {
-        std::size_t cnt = simd_decode_column(tbl->sample_rows, c_idx, simd_col_buf);
-        stats.count_val = cnt;
-        if (cnt > 0) {
-            SimdAggResult ar = simd_aggregate_doubles(simd_col_buf.data(), cnt);
-            stats.sum_val = ar.sum;
-            stats.min_val = ar.mn;
-            stats.max_val = ar.mx;
+    if (tbl->paged_only) {
+        scan_paged_aggregates_simd(db, *tbl, col_stats);
+    } else {
+        // Phase 7: SIMD column decode — extract doubles then accumulate
+        std::vector<double> simd_col_buf;
+        for (auto& [c_idx, stats] : col_stats) {
+            std::size_t cnt = simd_decode_column(tbl->sample_rows, c_idx, simd_col_buf);
+            stats.count_val = cnt;
+            if (cnt > 0) {
+                SimdAggResult ar = simd_aggregate_doubles(simd_col_buf.data(), cnt);
+                stats.sum_val = ar.sum;
+                stats.min_val = ar.mn;
+                stats.max_val = ar.mx;
+            }
         }
     }
 
-    double scale = (N > 0 && total_rows > N) ? (static_cast<double>(total_rows) / static_cast<double>(N)) : 1.0;
+    double scale = (!tbl->paged_only && N > 0 && total_rows > N) ? (static_cast<double>(total_rows) / static_cast<double>(N)) : 1.0;
 
     for (const auto& ep : expr_plans) {
         ColumnMetadata col_meta;
@@ -2266,7 +2573,7 @@ inline Result execute_extraction_query(std::string_view sql, SharedDatabaseState
                             const auto& v = r[cp.arg_col_idx];
                             std::string_view jv;
                             std::string tmp_s;
-                            if (v.type() == types::TypeID::Text || v.type() == types::TypeID::VarChar || v.type() == types::TypeID::JSON) {
+                            if (v.type() == types::TypeID::Text || v.type() == types::TypeID::VarChar || v.type() == types::TypeID::Char) {
                                 jv = v.get<std::string>();
                             } else {
                                 tmp_s = v.to_string();
@@ -2342,7 +2649,7 @@ inline Result execute_extraction_query(std::string_view sql, SharedDatabaseState
                             out.push_back(types::Value());
                         }
                     } else if (cp.func_type == CompiledFuncType::Round) {
-                        double d = (cp.arg_col_idx < r.size()) ? r[cp.arg_col_idx].get<double>() : 0.0;
+                        double d = (cp.arg_col_idx < r.size()) ? value_as_double(r[cp.arg_col_idx]) : 0.0;
                         double factor = std::pow(10.0, cp.round_decimals);
                         out.push_back(types::Value(std::round(d * factor) / factor));
                     } else if (cp.func_type == CompiledFuncType::Abs) {
@@ -2443,19 +2750,20 @@ inline Result execute_extraction_query(std::string_view sql, SharedDatabaseState
                     r_impl->table_ref = tbl;
                     r_impl->is_slice = true;
                     r_impl->slice_start = 0;
-                    r_impl->total_rows = std::min(tbl->sample_rows.size(), plan.max_rows);
+                    r_impl->total_rows = std::min(tbl->paged_only ? tbl->total_rows : tbl->sample_rows.size(), plan.max_rows);
                     return Result(std::move(r_impl));
                 }
             }
 
+            const std::size_t effective_total = tbl->paged_only ? tbl->total_rows : tbl->sample_rows.size();
             std::vector<std::vector<types::Value>> rows;
-            rows.reserve(std::min<std::size_t>(plan.max_rows, tbl->sample_rows.size()));
+            rows.reserve(std::min<std::size_t>(plan.max_rows, effective_total));
 
             std::size_t skipped_count = 0;
             std::unordered_set<std::string> seen_distinct;
 
             std::size_t loop_start = 0;
-            std::size_t loop_end = tbl->sample_rows.size();
+            std::size_t loop_end = effective_total;
 
             // Direct index slice optimization for ID predicates
             // When column 0 is an integer-based ID and the slice is exact, skip eval_predicate.
@@ -2529,36 +2837,33 @@ inline Result execute_extraction_query(std::string_view sql, SharedDatabaseState
                 }
             }
 
-            for (std::size_t ri = loop_start; ri < loop_end; ++ri) {
-                const auto& r = tbl->sample_rows[ri];
-                if (rows.size() >= plan.max_rows) break;
+            auto accept_plan_row = [&](std::size_t ri, const std::vector<types::Value>& r) -> bool {
+                if (ri < loop_start) return true;
+                if (ri >= loop_end || rows.size() >= plan.max_rows) return false;
                 if (plan.has_where && !skip_predicate) {
-                    // Inline bitset fast path for single IN predicate with small int values
                     if (plan.pred.op == "in" && plan.pred.in_bitset_valid &&
                         plan.pred.and_preds.empty() && plan.pred.or_preds.empty()) {
                         std::size_t ci = plan.pred.col_idx_cache;
                         if (ci < r.size()) {
                             std::int64_t t = value_as_int64(r[ci]);
-                            if (t < 0 || t >= 128 || !((plan.pred.in_bitset[t >> 6] >> (t & 63)) & 1)) continue;
-                        } else { continue; }
+                            if (t < 0 || t >= 128 || !((plan.pred.in_bitset[t >> 6] >> (t & 63)) & 1)) return true;
+                        } else { return true; }
                     } else {
-                        if (!eval_predicate(plan.pred, r, *tbl, &db)) continue;
+                        if (!eval_predicate(plan.pred, r, *tbl, &db)) return true;
                     }
                 }
                 if (skipped_count < plan.skip_rows) {
                     skipped_count++;
-                    continue;
+                    return true;
                 }
                 if (plan.is_distinct && plan.compiled.size() == 1) {
                     size_t c_idx = plan.compiled[0].arg_col_idx;
                     if (c_idx < r.size()) {
                         const auto& v = r[c_idx];
                         if (v.type() == types::TypeID::Text || v.type() == types::TypeID::VarChar) {
-                            if (!seen_distinct.insert(v.get<std::string>()).second)
-                                continue;
+                            if (!seen_distinct.insert(v.get<std::string>()).second) return true;
                         } else {
-                            if (!seen_distinct.insert(v.to_string()).second)
-                                continue;
+                            if (!seen_distinct.insert(v.to_string()).second) return true;
                         }
                     }
                 }
@@ -2566,9 +2871,18 @@ inline Result execute_extraction_query(std::string_view sql, SharedDatabaseState
                 if (plan.is_distinct && plan.compiled.size() > 1) {
                     std::string key;
                     for (const auto& v : eval_r) key += v.to_string() + "|";
-                    if (!seen_distinct.insert(key).second) continue;
+                    if (!seen_distinct.insert(key).second) return true;
                 }
                 rows.push_back(std::move(eval_r));
+                return rows.size() < plan.max_rows;
+            };
+
+            if (tbl->paged_only) {
+                (void)state_storage::scan_paged_rows(db, *tbl, 0, accept_plan_row);
+            } else {
+                for (std::size_t ri = loop_start; ri < loop_end; ++ri) {
+                    if (!accept_plan_row(ri, tbl->sample_rows[ri])) break;
+                }
             }
             return create_result(0, true, plan.cols, std::move(rows), rows.size(), true);
         }
@@ -2882,7 +3196,7 @@ inline Result execute_extraction_query(std::string_view sql, SharedDatabaseState
                     out.push_back(types::Value());
                 }
             } else if (cp.func_type == CompiledFuncType::Round) {
-                double d = (cp.arg_col_idx < r.size()) ? r[cp.arg_col_idx].get<double>() : 0.0;
+                double d = (cp.arg_col_idx < r.size()) ? value_as_double(r[cp.arg_col_idx]) : 0.0;
                 double factor = std::pow(10.0, cp.round_decimals);
                 out.push_back(types::Value(std::round(d * factor) / factor));
                     } else if (cp.func_type == CompiledFuncType::Abs) {
@@ -2959,7 +3273,7 @@ inline Result execute_extraction_query(std::string_view sql, SharedDatabaseState
                     const auto& v = r[cp.arg_col_idx];
                     std::string_view jv;
                     std::string tmp_s;
-                    if (v.type() == types::TypeID::Text || v.type() == types::TypeID::VarChar || v.type() == types::TypeID::JSON) {
+                    if (v.type() == types::TypeID::Text || v.type() == types::TypeID::VarChar || v.type() == types::TypeID::Char) {
                         jv = v.get<std::string>();
                     } else {
                         tmp_s = v.to_string();
@@ -2993,12 +3307,18 @@ inline Result execute_extraction_query(std::string_view sql, SharedDatabaseState
         return out;
     };
 
+    const std::size_t effective_total_rows = tbl->paged_only ? tbl->total_rows : tbl->sample_rows.size();
     if (has_where && filter_col_idx == 0 && pred.op == "=" && skip_rows == 0) {
         try {
             std::int64_t target_id = std::stoll(pred.value);
-            if (target_id >= 1 && target_id <= static_cast<std::int64_t>(tbl->sample_rows.size())) {
+            if (target_id >= 1 && target_id <= static_cast<std::int64_t>(effective_total_rows)) {
                 std::size_t idx = static_cast<std::size_t>(target_id - 1);
-                if (idx < tbl->sample_rows.size() && !tbl->sample_rows[idx].empty() && tbl->sample_rows[idx][0].to_string() == pred.value) {
+                if (tbl->paged_only) {
+                    auto prow = state_storage::fetch_paged_row(db, *tbl, idx);
+                    if (prow && prow.value() && !prow.value()->empty() && (*prow.value())[0].to_string() == pred.value) {
+                        return create_result(0, true, std::move(cols), {eval_row_compiled(*prow.value())}, 1, true);
+                    }
+                } else if (idx < tbl->sample_rows.size() && !tbl->sample_rows[idx].empty() && tbl->sample_rows[idx][0].to_string() == pred.value) {
                     return create_result(0, true, std::move(cols), {eval_row_compiled(tbl->sample_rows[idx])}, 1, true);
                 }
             }
@@ -3006,13 +3326,13 @@ inline Result execute_extraction_query(std::string_view sql, SharedDatabaseState
     }
 
     std::vector<std::vector<types::Value>> rows;
-    rows.reserve(std::min<std::size_t>(max_rows, tbl->sample_rows.size()));
+    rows.reserve(std::min<std::size_t>(max_rows, effective_total_rows));
 
     std::size_t skipped_count = 0;
     std::unordered_set<std::string> seen_distinct;
 
     std::size_t loop_start = 0;
-    std::size_t loop_end = tbl->sample_rows.size();
+    std::size_t loop_end = effective_total_rows;
     bool skip_pred = false;
     if (has_where && filter_col_idx == 0 && pred.is_numeric) {
         if (pred.op == "<=") {
@@ -3056,39 +3376,48 @@ inline Result execute_extraction_query(std::string_view sql, SharedDatabaseState
         }
     }
 
-    for (std::size_t ri = loop_start; ri < loop_end; ++ri) {
-        const auto& r = tbl->sample_rows[ri];
+    auto accept_row = [&](std::size_t ri, const std::vector<types::Value>& r) -> bool {
+        if (ri < loop_start) return true;
+        if (ri >= loop_end || rows.size() >= max_rows) return false;
         if (has_where && !skip_pred) {
-            // Inline bitset fast path for single IN predicate with small int values
             if (pred.op == "in" && pred.in_bitset_valid &&
                 pred.and_preds.empty() && pred.or_preds.empty()) {
                 std::size_t ci = pred.col_idx_cache;
                 if (ci < r.size()) {
                     std::int64_t t = value_as_int64(r[ci]);
-                    if (t < 0 || t >= 128 || !((pred.in_bitset[t >> 6] >> (t & 63)) & 1)) continue;
-                } else { continue; }
+                    if (t < 0 || t >= 128 || !((pred.in_bitset[t >> 6] >> (t & 63)) & 1)) return true;
+                } else { return true; }
             } else {
-                if (!eval_predicate(pred, r, *tbl, &db)) continue;
+                if (!eval_predicate(pred, r, *tbl, &db)) return true;
             }
         }
 
         if (skipped_count < skip_rows) {
             skipped_count++;
-            continue;
+            return true;
         }
 
-        if (rows.size() >= max_rows) break;
+        if (rows.size() >= max_rows) return false;
 
         auto out_row = eval_row_compiled(r);
         if (is_distinct) {
             std::string row_key;
             for (const auto& v : out_row) row_key += v.to_string() + "\x1F";
             if (!seen_distinct.insert(row_key).second) {
-                continue;
+                return true;
             }
         }
 
         rows.push_back(std::move(out_row));
+        return rows.size() < max_rows;
+    };
+
+    if (tbl->paged_only) {
+        (void)state_storage::scan_paged_rows(db, *tbl, 0, accept_row);
+    } else {
+        for (std::size_t ri = loop_start; ri < loop_end; ++ri) {
+            if (!accept_row(ri, tbl->sample_rows[ri])) break;
+        }
     }
 
     {
@@ -3124,7 +3453,69 @@ inline Result execute_window_query(std::string_view sql, SharedDatabaseState& db
             if (!tbl) return create_result(0, false);
 
             std::shared_lock<std::shared_mutex> lock(tbl->mutex);
-            std::size_t total_n = tbl->sample_rows.size();
+            std::vector<std::vector<types::Value>> out_rows;
+            if (tbl->paged_only) {
+                // Bounded top-K heap using direct projected sort-key scan (avoids materializing all 20M rows)
+                tbl->ensure_layout();
+                const auto& layout = *tbl->cached_layout;
+                struct TopKItem {
+                    double key;
+                    PageID pid;
+                    std::uint32_t slot;
+                };
+                auto cmp = [&](const TopKItem& a, const TopKItem& b) {
+                    // Heap top is the worst candidate to evict
+                    return plan.desc ? (a.key > b.key) : (a.key < b.key);
+                };
+                std::priority_queue<TopKItem, std::vector<TopKItem>, decltype(cmp)> heap(cmp);
+                const std::size_t k = plan.max_rows;
+                if (k > 0) {
+                    (void)state_storage::scan_paged_raw(
+                        db, *tbl,
+                        [&](PageID pid, std::uint32_t slot, std::size_t, std::span<const std::byte> rb) {
+                            double sk = 0.0;
+                            if (!read_fixed_numeric_raw(rb, layout, plan.sort_idx, sk)) {
+                                if (plan.sort_idx < layout.column_count()) {
+                                    storage::RecordView view(rb, layout);
+                                    sk = value_as_double(view.field(plan.sort_idx));
+                                }
+                            }
+                            if (heap.size() < k) {
+                                heap.push({sk, pid, slot});
+                            } else {
+                                const bool better = plan.desc ? (sk > heap.top().key) : (sk < heap.top().key);
+                                if (better) {
+                                    heap.pop();
+                                    heap.push({sk, pid, slot});
+                                }
+                            }
+                            return true;
+                        });
+                }
+                std::vector<TopKItem> winners;
+                winners.reserve(heap.size());
+                while (!heap.empty()) {
+                    winners.push_back(heap.top());
+                    heap.pop();
+                }
+                std::reverse(winners.begin(), winners.end());
+                out_rows.reserve(winners.size());
+                for (std::size_t i = 0; i < winners.size(); ++i) {
+                    auto h = db.buffer_pool->fetch_page(winners[i].pid);
+                    if (!h) continue;
+                    storage::TablePage page(std::move(h.value()));
+                    auto rb = page.get(storage::RecordID(winners[i].pid, winners[i].slot));
+                    if (!rb) continue;
+                    auto rec = storage::RecordDeserializer::deserialize(rb.value(), layout);
+                    auto row = rec.fields();
+                    if (plan.has_rownum) row.push_back(types::Value(static_cast<std::int64_t>(i + 1)));
+                    if (plan.has_rank) row.push_back(types::Value(static_cast<std::int64_t>(i + 1)));
+                    out_rows.push_back(std::move(row));
+                }
+                return create_result(out_rows.size(), true, plan.cols, std::move(out_rows), out_rows.size(), true);
+            }
+            const auto& win_rows = tbl->sample_rows;
+            std::size_t total_n = win_rows.size();
             std::size_t row_count = std::min<std::size_t>(plan.max_rows, total_n);
 
             std::vector<std::size_t> indices(total_n);
@@ -3132,8 +3523,8 @@ inline Result execute_window_query(std::string_view sql, SharedDatabaseState& db
 
             std::vector<double> sort_keys(total_n);
             for (std::size_t i = 0; i < total_n; ++i) {
-                if (plan.sort_idx < tbl->sample_rows[i].size()) {
-                    sort_keys[i] = value_as_double(tbl->sample_rows[i][plan.sort_idx]);
+                if (plan.sort_idx < win_rows[i].size()) {
+                    sort_keys[i] = value_as_double(win_rows[i][plan.sort_idx]);
                 } else {
                     sort_keys[i] = 0.0;
                 }
@@ -3149,11 +3540,10 @@ inline Result execute_window_query(std::string_view sql, SharedDatabaseState& db
                 });
             }
 
-            std::vector<std::vector<types::Value>> out_rows;
             out_rows.reserve(row_count);
 
             for (std::size_t i = 0; i < row_count; ++i) {
-                std::vector<types::Value> row = tbl->sample_rows[indices[i]];
+                std::vector<types::Value> row = win_rows[indices[i]];
                 if (plan.has_rownum) {
                     row.push_back(types::Value(static_cast<std::int64_t>(i + 1)));
                 }
@@ -3226,7 +3616,17 @@ inline Result execute_window_query(std::string_view sql, SharedDatabaseState& db
     std::size_t sort_idx = tbl->get_col_idx(sort_col);
     if (sort_idx == static_cast<std::size_t>(-1)) sort_idx = 0;
 
-    std::size_t total_n = tbl->sample_rows.size();
+    std::vector<std::vector<types::Value>> paged_rows_buf;
+    if (tbl->paged_only) {
+        paged_rows_buf.reserve(tbl->total_rows);
+        (void)state_storage::scan_paged_rows(db, *tbl, 0,
+            [&](std::size_t, const std::vector<types::Value>& row) {
+                paged_rows_buf.push_back(row);
+                return true;
+            });
+    }
+    const auto& win_rows = tbl->paged_only ? paged_rows_buf : tbl->sample_rows;
+    std::size_t total_n = win_rows.size();
     std::size_t row_count = std::min<std::size_t>(max_rows, total_n);
 
     std::vector<std::size_t> indices(total_n);
@@ -3234,8 +3634,8 @@ inline Result execute_window_query(std::string_view sql, SharedDatabaseState& db
 
     std::vector<double> sort_keys(total_n);
     for (std::size_t i = 0; i < total_n; ++i) {
-        if (sort_idx < tbl->sample_rows[i].size()) {
-            sort_keys[i] = value_as_double(tbl->sample_rows[i][sort_idx]);
+        if (sort_idx < win_rows[i].size()) {
+            sort_keys[i] = value_as_double(win_rows[i][sort_idx]);
         } else {
             sort_keys[i] = 0.0;
         }
@@ -3258,7 +3658,7 @@ inline Result execute_window_query(std::string_view sql, SharedDatabaseState& db
     bool has_rank = (s.find("rank()") != std::string::npos);
 
     for (std::size_t i = 0; i < row_count; ++i) {
-        std::vector<types::Value> row = tbl->sample_rows[indices[i]];
+        std::vector<types::Value> row = win_rows[indices[i]];
         if (has_rownum) {
             row.push_back(types::Value(static_cast<std::int64_t>(i + 1)));
         }
@@ -3569,25 +3969,119 @@ inline Result execute_group_by_query(std::string_view sql, SharedDatabaseState& 
 
     if (group_col_indices.size() == 1) {
         std::size_t gc = group_col_indices[0];
-        // peek at first non-empty row to determine column type
-        for (const auto& row : tbl_group->sample_rows) {
-            if (row.empty()) continue;
-            if (gc < row.size()) {
-                auto tid = row[gc].type();
+        if (tbl_group->paged_only) {
+            auto first_row = state_storage::fetch_paged_row(db, *tbl_group, 0);
+            if (first_row && first_row.value() && gc < first_row.value()->size()) {
+                auto tid = (*first_row.value())[gc].type();
                 if (tid == types::TypeID::Boolean || tid == types::TypeID::BigInt ||
                     tid == types::TypeID::Integer || tid == types::TypeID::SmallInt) {
                     use_int_fast_path = true;
                 }
             }
-            break;
+        } else {
+            // peek at first non-empty row to determine column type
+            for (const auto& row : tbl_group->sample_rows) {
+                if (row.empty()) continue;
+                if (gc < row.size()) {
+                    auto tid = row[gc].type();
+                    if (tid == types::TypeID::Boolean || tid == types::TypeID::BigInt ||
+                        tid == types::TypeID::Integer || tid == types::TypeID::SmallInt) {
+                        use_int_fast_path = true;
+                    }
+                }
+                break;
+            }
         }
     }
 
-    if (use_int_fast_path) {
+    if (tbl_group->paged_only && !has_where) {
+        // Direct column-projected scan for paged_only GROUP BY (zero full-row deserialization)
+        tbl_group->ensure_layout();
+        const auto& layout = *tbl_group->cached_layout;
+        std::string scratch_key;
+        scratch_key.reserve(64);
+        (void)state_storage::scan_paged_raw(
+            db, *tbl_group,
+            [&](PageID, std::uint32_t, std::size_t, std::span<const std::byte> rb) {
+                scratch_key.clear();
+                bool need_key_vals = false;
+                for (std::size_t c_idx : group_col_indices) {
+                    if (c_idx >= layout.column_count()) {
+                        scratch_key += "NULL\x1F";
+                        continue;
+                    }
+                    storage::RecordView view(rb, layout);
+                    if (view.is_null(c_idx)) {
+                        scratch_key += "NULL\x1F";
+                    } else {
+                        const auto& col = layout.column(c_idx);
+                        if (col.type == types::TypeID::Text || col.type == types::TypeID::VarChar || col.type == types::TypeID::Char) {
+                            auto fv = view.field_view(c_idx);
+                            if (fv.type() == types::TypeID::Text || fv.type() == types::TypeID::VarChar || fv.type() == types::TypeID::Char) {
+                                const auto sv = fv.as_string_view();
+                                scratch_key.append(sv.data(), sv.size());
+                            } else {
+                                scratch_key += view.field(c_idx).to_string();
+                            }
+                        } else {
+                            scratch_key += view.field(c_idx).to_string();
+                        }
+                        scratch_key.push_back('\x1F');
+                    }
+                }
+                auto it = groups.find(scratch_key);
+                if (it == groups.end()) {
+                    need_key_vals = true;
+                    GroupState gs;
+                    gs.key_vals.reserve(group_col_indices.size());
+                    if (need_key_vals) {
+                        storage::RecordView view(rb, layout);
+                        for (std::size_t c_idx : group_col_indices) {
+                            if (c_idx < layout.column_count()) gs.key_vals.push_back(view.field(c_idx));
+                            else gs.key_vals.push_back(types::Value());
+                        }
+                    }
+                    gs.count = 0;
+                    gs.sums.resize(proj_items.size(), 0.0);
+                    gs.mins.resize(proj_items.size(), 1e30);
+                    gs.maxs.resize(proj_items.size(), -1e30);
+                    gs.non_null_counts.resize(proj_items.size(), 0);
+                    group_order.push_back(scratch_key);
+                    it = groups.emplace(scratch_key, std::move(gs)).first;
+                }
+                GroupState& state = it->second;
+                state.count++;
+                for (std::size_t p = 0; p < proj_items.size(); ++p) {
+                    const auto& pi = proj_items[p];
+                    if (pi.is_agg) {
+                        if (pi.agg_arg == "*") {
+                            state.non_null_counts[p]++;
+                        } else {
+                            double d = 0.0;
+                            bool ok = read_fixed_numeric_raw(rb, layout, pi.agg_col_idx, d);
+                            if (!ok && pi.agg_col_idx < layout.column_count()) {
+                                storage::RecordView view(rb, layout);
+                                if (!view.is_null(pi.agg_col_idx)) {
+                                    d = value_as_double(view.field(pi.agg_col_idx));
+                                    ok = true;
+                                }
+                            }
+                            if (ok) {
+                                state.sums[p] += d;
+                                if (d < state.mins[p]) state.mins[p] = d;
+                                if (d > state.maxs[p]) state.maxs[p] = d;
+                                state.non_null_counts[p]++;
+                            }
+                        }
+                    }
+                }
+                return true;
+            });
+    } else if (use_int_fast_path) {
         std::size_t gc = group_col_indices[0];
-        for (const auto& row : tbl_group->sample_rows) {
-            if (row.empty()) continue;
-            if (has_where && !eval_predicate(where_pred, row, *tbl_group, &db)) continue;
+        auto process_int_row = [&](const std::vector<types::Value>& row) {
+            if (row.empty()) return;
+            if (has_where && !eval_predicate(where_pred, row, *tbl_group, &db)) return;
             bool is_null_key = (gc >= row.size() || row[gc].is_null());
             std::int64_t ikey = is_null_key ? 0 : value_as_int64(row[gc]);
             GroupState* state_ptr = nullptr;
@@ -3637,6 +4131,15 @@ inline Result execute_group_by_query(std::string_view sql, SharedDatabaseState& 
                     }
                 }
             }
+        };
+        if (tbl_group->paged_only) {
+            (void)state_storage::scan_paged_rows(db, *tbl_group, 0,
+                [&](std::size_t, const std::vector<types::Value>& row) {
+                    process_int_row(row);
+                    return true;
+                });
+        } else {
+            for (const auto& row : tbl_group->sample_rows) process_int_row(row);
         }
         // Convert int_groups to string groups for unified output path
         if (int_has_null) {
@@ -3653,9 +4156,9 @@ inline Result execute_group_by_query(std::string_view sql, SharedDatabaseState& 
             }
         }
     } else {
-    for (const auto& row : tbl_group->sample_rows) {
+    auto process_str_row = [&](const std::vector<types::Value>& row) {
         if (has_where && !eval_predicate(where_pred, row, *tbl_group, &db)) {
-            continue;
+            return;
         }
 
         std::string gkey;
@@ -3704,6 +4207,15 @@ inline Result execute_group_by_query(std::string_view sql, SharedDatabaseState& 
                 }
             }
         }
+    };
+    if (tbl_group->paged_only) {
+        (void)state_storage::scan_paged_rows(db, *tbl_group, 0,
+            [&](std::size_t, const std::vector<types::Value>& row) {
+                process_str_row(row);
+                return true;
+            });
+    } else {
+        for (const auto& row : tbl_group->sample_rows) process_str_row(row);
     }
     } // end else (non-fast-path)
 

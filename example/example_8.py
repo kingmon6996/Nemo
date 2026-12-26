@@ -84,9 +84,8 @@ def main():
             print(f"    - Aggregate Average Price: ${avg_price:.2f}")
 
     # Clean up local database file
-        try:
-        except OSError:
-            pass
+        import shutil
+        shutil.rmtree(f".nemo/{DB_NAME}", ignore_errors=True)
 
     print("\n[PASS] Example 8 completed successfully!\n")
 

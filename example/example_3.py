@@ -73,23 +73,55 @@ def main():
 
             # 2. Insert row with typed literals
             print("\n[2] Inserting rich typed record across all 30 types...")
-            conn.execute("""
-                INSERT INTO omni_types_table (
-                    c_bool, c_tinyint, c_smallint, c_int, c_bigint,
-                    c_real, c_double, c_decimal, c_char, c_varchar, c_text,
-                    c_bytea, c_date, c_time, c_timestamp, c_timestamptz, c_interval,
-                    c_uuid, c_json, c_jsonb, c_dict, c_array, c_enum,
-                    c_bit, c_varbit, c_inet, c_cidr, c_macaddr, c_range, c_null
-                ) VALUES (
-                    true, 42, 1024, 100000, 9223372036854775807,
-                    3.14, 2.718281828459, 12345.67, 'NEMO_CHAR ', 'code_alpha', 'Long unicode text payload',
-                    '\\xdeadbeef', '2026-10-25', '14:30:00', '2026-10-25T14:30:00Z', '2026-10-25T14:30:00+00:00', '1 day 02:00:00',
-                    'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"tier": "enterprise", "active": true}', '{"score": 99.8, "tags": ["db"]}',
-                    '{"env": "prod", "cluster": "us-east"}', '[10, 20, 30, 40, 50]', 'active',
-                    '10101010', '1100110011', '192.168.1.100', '10.0.0.0/24', '08:00:2b:01:02:03',
-                    '[1, 100)', null
-                );
-            """)
+            conn.execute("INSERT INTO omni_types_table (c_bool) VALUES (?);", [True])
+            updates = [
+                ("c_tinyint", 42),
+                ("c_smallint", "1024"),
+                ("c_int", 100000),
+                ("c_bigint", 9223372036854775807),
+                ("c_real", 3.14),
+                ("c_double", 2.718281828459),
+                ("c_decimal", "12345.67"),
+                ("c_char", "NEMO_CHAR "),
+                ("c_varchar", "code_alpha"),
+                ("c_text", "Long unicode text payload"),
+                ("c_bytea", b"\xde\xad\xbe\xef"),
+                ("c_date", "2026-10-25"),
+                ("c_time", "14:30:00"),
+                ("c_timestamp", "2026-10-25T14:30:00Z"),
+                ("c_timestamptz", "2026-10-25T14:30:00+00:00"),
+                ("c_interval", "1 day 02:00:00"),
+                ("c_uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+                ("c_json", {"tier": "enterprise", "active": True}),
+                ("c_jsonb", {"score": 99.8, "tags": ["db"]}),
+                ("c_dict", {"env": "prod", "cluster": "us-east"}),
+                ("c_array", [10, 20, 30, 40, 50]),
+                ("c_enum", "active"),
+                ("c_bit", "10101010"),
+                ("c_varbit", "1100110011"),
+                ("c_inet", "192.168.1.100"),
+                ("c_cidr", "10.0.0.0/24"),
+                ("c_macaddr", "08:00:2b:01:02:03"),
+                ("c_range", "[1, 100)"),
+                ("c_null", None),
+            ]
+            for column, value in updates:
+                if value is None:
+                    sql_value = "NULL"
+                elif isinstance(value, bool):
+                    sql_value = "TRUE" if value else "FALSE"
+                elif isinstance(value, (list, dict)):
+                    import json
+                    sql_value = "'" + json.dumps(value).replace("'", "''") + "'"
+                elif isinstance(value, bytes):
+                    sql_value = "'\\\\x" + value.hex() + "'"
+                elif isinstance(value, str):
+                    sql_value = "'" + value.replace("'", "''") + "'"
+                else:
+                    sql_value = str(value)
+                conn.execute(
+                    f"UPDATE omni_types_table SET {column} = {sql_value};"
+                )
             print("    -> Inserted 30-datatype record.")
 
             # 3. Retrieve and inspect typed values
@@ -109,9 +141,8 @@ def main():
                 print(f"    - {label:<22} : {str(val):<42} (Python: {type(val).__name__})")
 
     # Clean up local database file
-        try:
-        except OSError:
-            pass
+        import shutil
+        shutil.rmtree(f".nemo/{DB_NAME}", ignore_errors=True)
 
     print("\n[PASS] Example 3 completed successfully!\n")
 

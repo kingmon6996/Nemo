@@ -354,7 +354,7 @@ Result<Database> Database::open(std::string_view path, const DatabaseConfig& con
                 : fs::path(data_path.string() + ".wal");
             std::string wal_dir = wal_path.string();
             db.m_impl->wal_manager = std::make_unique<wal::WALManager>(
-                wal_dir, wal::DurabilityMode::Normal);
+                wal_dir, wal::DurabilityMode::Full);
         } catch (const std::exception& error) {
             NEMO_LOG_ERROR("WAL", error.what());
             return Status::IOError;
@@ -432,6 +432,13 @@ Result<Database> Database::open(std::string_view path, const DatabaseConfig& con
         if (is_existing_db) {
             auto load_result = db.m_impl->shared_state->load_page_state();
             if (!load_result) return load_result.error();
+            auto replay_result = api::state_storage::replay_committed_wal(
+                *db.m_impl->shared_state,
+                wal_path.string(),
+                db.m_impl->shared_state->last_persisted_lsn.load(std::memory_order_acquire));
+            if (!replay_result) return replay_result.error();
+        } else {
+            db.m_impl->shared_state->metadata_dirty.store(true, std::memory_order_release);
         }
         db.m_impl->state_ready = true;
     }

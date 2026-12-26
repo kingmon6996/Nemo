@@ -56,23 +56,37 @@ std::size_t TablePage::free_space() const {
     return 0; // Corrupt if upper < lower
 }
 
+std::uint32_t TablePage::slot_count() const {
+    return header()->slot_count;
+}
+
+std::uint32_t TablePage::live_record_count() const {
+    return header()->live_record_count;
+}
+
 Result<RecordID> TablePage::insert(const std::vector<std::byte>& record_bytes) {
+    return insert(std::span<const std::byte>(record_bytes.data(), record_bytes.size()));
+}
+
+Result<RecordID> TablePage::insert(std::span<const std::byte> record_bytes) {
     if (record_bytes.size() > page_size() - sizeof(PageHeader) - sizeof(TablePageHeader) - sizeof(Slot)) {
         return nemo::Status::InvalidArgument; // RecordTooLarge
     }
 
     auto* hdr = header();
     
-    // Find free slot or add new one
+    // Find free slot only if there are tombstones; otherwise O(1) append
     std::uint32_t target_slot_id = RecordID::INVALID_SLOT;
     auto* slots = reinterpret_cast<Slot*>(
         reinterpret_cast<std::byte*>(hdr) + sizeof(TablePageHeader)
     );
     
-    for (std::uint32_t i = 0; i < hdr->slot_count; ++i) {
-        if (!slots[i].is_live()) { // deleted or empty
-            target_slot_id = i;
-            break;
+    if (hdr->live_record_count < hdr->slot_count) {
+        for (std::uint32_t i = 0; i < hdr->slot_count; ++i) {
+            if (!slots[i].is_live()) { // deleted or empty
+                target_slot_id = i;
+                break;
+            }
         }
     }
 
@@ -155,7 +169,63 @@ Result<void> TablePage::erase(const RecordID& id) {
     return {};
 }
 
+Result<std::span<std::byte>> TablePage::get_mutable(const RecordID& id) {
+    if (id.page_id() != page_id()) return nemo::Status::InvalidArgument;
+    auto* hdr = header();
+    if (id.slot_id() >= hdr->slot_count) return nemo::Status::NotFound;
+    auto* slots = reinterpret_cast<Slot*>(
+        reinterpret_cast<std::byte*>(hdr) + sizeof(TablePageHeader));
+    auto& slot = slots[id.slot_id()];
+    if (!slot.is_live()) return nemo::Status::NotFound;
+    std::byte* page_data = reinterpret_cast<std::byte*>(hdr) - sizeof(PageHeader);
+    if (slot.offset + slot.length > page_size()) return nemo::Status::InternalError;
+    return std::span<std::byte>(page_data + slot.offset, slot.length);
+}
+
+bool TablePage::get_slot_if_live(std::uint32_t slot_id, std::span<const std::byte>& out_span) const {
+    const auto* hdr = header();
+    if (slot_id >= hdr->slot_count) return false;
+    const auto* slots = reinterpret_cast<const Slot*>(
+        reinterpret_cast<const std::byte*>(hdr) + sizeof(TablePageHeader));
+    const auto& slot = slots[slot_id];
+    if (!slot.is_live()) return false;
+    const std::byte* page_data = reinterpret_cast<const std::byte*>(hdr) - sizeof(PageHeader);
+    if (slot.offset + slot.length > page_size()) return false;
+    out_span = std::span<const std::byte>(page_data + slot.offset, slot.length);
+    return true;
+}
+
+bool TablePage::get_slot_mutable_if_live(std::uint32_t slot_id, std::span<std::byte>& out_span) {
+    auto* hdr = header();
+    if (slot_id >= hdr->slot_count) return false;
+    auto* slots = reinterpret_cast<Slot*>(
+        reinterpret_cast<std::byte*>(hdr) + sizeof(TablePageHeader));
+    auto& slot = slots[slot_id];
+    if (!slot.is_live()) return false;
+    std::byte* page_data = reinterpret_cast<std::byte*>(hdr) - sizeof(PageHeader);
+    if (slot.offset + slot.length > page_size()) return false;
+    out_span = std::span<std::byte>(page_data + slot.offset, slot.length);
+    return true;
+}
+
+bool TablePage::erase_slot_if_live(std::uint32_t slot_id) {
+    auto* hdr = header();
+    if (slot_id >= hdr->slot_count) return false;
+    auto* slots = reinterpret_cast<Slot*>(
+        reinterpret_cast<std::byte*>(hdr) + sizeof(TablePageHeader));
+    auto& slot = slots[slot_id];
+    if (!slot.is_live()) return false;
+    slot.set_deleted();
+    hdr->live_record_count--;
+    m_handle.mark_dirty();
+    return true;
+}
+
 Result<void> TablePage::update(const RecordID& id, const std::vector<std::byte>& record_bytes) {
+    return update(id, std::span<const std::byte>(record_bytes.data(), record_bytes.size()));
+}
+
+Result<void> TablePage::update(const RecordID& id, std::span<const std::byte> record_bytes) {
     if (id.page_id() != page_id()) return nemo::Status::InvalidArgument;
     
     auto* hdr = header();

@@ -44,6 +44,7 @@ public:
     Result<void> write_page_from_recovery(const Page& page);
 
     Result<PageID> allocate_page();
+    Result<PageID> reserve_page_id();
     Result<void> deallocate_page(PageID page_id);
 
     Result<void> flush();
@@ -79,6 +80,8 @@ private:
     FreePageManager m_free_page_manager;
     wal::WALManager* m_wal_manager{nullptr};
     std::recursive_mutex m_write_mutex;
+    std::mutex m_alloc_mutex;
+    std::uint64_t m_extended_pages{0};
     bool m_is_open{false};
 };
 

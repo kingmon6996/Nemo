@@ -10,7 +10,7 @@ namespace nemo::storage {
 namespace {
 
 Result<void> flush_page_wal(wal::WALManager* manager, const Page& page) {
-    if (manager == nullptr) return {};
+    if (manager == nullptr || page.id().value() == 0) return {};
     const wal::LSN page_lsn(page.read_header().lsn);
     if (!page_lsn.is_valid()) return {};
 
@@ -18,7 +18,9 @@ Result<void> flush_page_wal(wal::WALManager* manager, const Page& page) {
         manager->flush_up_to(page_lsn);
         return {};
     } catch (const std::exception& error) {
-        NEMO_LOG_ERROR("BufferPool", error.what());
+        NEMO_LOG_ERROR("BufferPool", std::string(error.what()) +
+            " (page_id=" + std::to_string(page.id().value()) +
+            ", page_lsn=" + std::to_string(page_lsn.value()) + ")");
         return Status::IOError;
     }
 }
@@ -26,7 +28,8 @@ Result<void> flush_page_wal(wal::WALManager* manager, const Page& page) {
 } // namespace
 
 BufferPool::BufferPool(std::size_t pool_size, DiskManager* disk_manager, wal::WALManager* wal_manager)
-    : m_disk_manager(disk_manager), m_wal_manager(wal_manager), m_pool_size(pool_size) {
+    : m_disk_manager(disk_manager), m_wal_manager(wal_manager), m_pool_size(pool_size),
+      m_page_size(disk_manager ? disk_manager->page_size() : 8192) {
     
     m_frames.resize(pool_size);
     m_replacer = std::make_unique<ClockReplacer>(m_pool_size);
@@ -174,21 +177,101 @@ Result<PageHandle> BufferPool::fetch_page(PageID page_id) {
 }
 
 Result<PageHandle> BufferPool::allocate_page() {
-    auto id_res = m_disk_manager->allocate_page();
+    auto id_res = m_disk_manager->reserve_page_id();
     if (!id_res) return Result<PageHandle>(id_res.error());
-    PageID new_page_id = id_res.value();
-    auto handle = fetch_page(new_page_id);
-    if (!handle) return handle.error();
+    const PageID new_page_id = id_res.value();
 
-    auto& page = handle.value().get_mut();
+    FrameID frame_id;
+    PageID evicted_page_id{};
+    bool evicted_page = false;
+    {
+        std::unique_lock<std::mutex> lock(m_page_table_mutex);
+        auto existing = m_page_table.find(new_page_id);
+        if (existing != m_page_table.end()) {
+            lock.unlock();
+            auto handle = fetch_page(new_page_id);
+            if (!handle) return handle.error();
+            auto& page = handle.value().get_mut();
+            std::fill(page.data().begin(), page.data().end(), std::byte{0});
+            PageHeader header{};
+            header.page_id = new_page_id;
+            header.page_type = PageType::Invalid;
+            header.payload_size = static_cast<std::uint32_t>(page.payload_span().size());
+            page.write_header(header);
+            handle.value().mark_dirty();
+            return std::move(handle.value());
+        }
+
+        if (!m_free_list.empty()) {
+            frame_id = m_free_list.front();
+            m_free_list.pop_front();
+        } else {
+            auto victim_opt = m_replacer->victim();
+            if (!victim_opt) {
+                return Result<PageHandle>(Status::InternalError);
+            }
+            frame_id = victim_opt.value();
+            m_stats.evictions.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        auto& frame = m_frames[frame_id.value()];
+        if (frame->is_valid()) {
+            evicted_page_id = frame->page_id();
+            m_page_table.erase(evicted_page_id);
+            m_loading_pages.insert(evicted_page_id);
+            evicted_page = true;
+        }
+
+        m_loading_pages.insert(new_page_id);
+        frame->pin();
+        m_replacer->pin(frame_id);
+    }
+
+    auto& frame = m_frames[frame_id.value()];
+    std::unique_lock<std::mutex> io_lock(frame->io_mutex());
+
+    if (frame->is_valid() && frame->is_dirty()) {
+        auto write_res = flush_page_wal(m_wal_manager, frame->page());
+        if (write_res) write_res = m_disk_manager->write_page(frame->page());
+        if (!write_res) {
+            frame->unpin();
+            unpin_page(frame_id);
+            io_lock.unlock();
+            {
+                std::lock_guard<std::mutex> lock(m_page_table_mutex);
+                if (evicted_page) m_page_table[evicted_page_id] = frame_id;
+                m_loading_pages.erase(new_page_id);
+                if (evicted_page) m_loading_pages.erase(evicted_page_id);
+            }
+            m_page_table_cv.notify_all();
+            return Result<PageHandle>(write_res.error());
+        }
+        frame->set_dirty(false);
+        m_stats.flushes.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    frame->page() = Page(new_page_id, m_page_size);
+    auto& page = frame->page();
     std::fill(page.data().begin(), page.data().end(), std::byte{0});
     PageHeader header{};
     header.page_id = new_page_id;
     header.page_type = PageType::Invalid;
     header.payload_size = static_cast<std::uint32_t>(page.payload_span().size());
     page.write_header(header);
-    handle.value().mark_dirty();
-    return std::move(handle.value());
+    frame->set_page_id(new_page_id);
+    frame->set_valid(true);
+    frame->set_dirty(true);
+    m_replacer->record_access(frame_id);
+
+    io_lock.unlock();
+    {
+        std::lock_guard<std::mutex> lock(m_page_table_mutex);
+        m_page_table[new_page_id] = frame_id;
+        m_loading_pages.erase(new_page_id);
+        if (evicted_page) m_loading_pages.erase(evicted_page_id);
+    }
+    m_page_table_cv.notify_all();
+    return PageHandle(this, frame.get());
 }
 
 Result<void> BufferPool::flush_page(PageID page_id) {
@@ -219,17 +302,27 @@ Result<void> BufferPool::flush_page(PageID page_id) {
 }
 
 Result<void> BufferPool::flush_all() {
-    std::lock_guard<std::mutex> page_lock(m_page_table_mutex);
-    
-    for (const auto& [page_id, frame_id] : m_page_table) {
+    // Snapshot dirty (PageID, FrameID) pairs under m_page_table_mutex, then release
+    // the page-table lock so disk/WAL I/O does not block cache hits or page lookups.
+    std::vector<std::pair<PageID, FrameID>> dirty_candidates;
+    {
+        std::lock_guard<std::mutex> page_lock(m_page_table_mutex);
+        dirty_candidates.reserve(m_page_table.size());
+        for (const auto& [page_id, frame_id] : m_page_table) {
+            if (m_frames[frame_id.value()]->is_dirty()) {
+                dirty_candidates.emplace_back(page_id, frame_id);
+            }
+        }
+    }
+
+    for (const auto& [page_id, frame_id] : dirty_candidates) {
         auto& frame = m_frames[frame_id.value()];
         std::lock_guard<std::mutex> io_lock(frame->io_mutex());
-        
-        if (frame->is_valid() && frame->is_dirty()) {
+
+        if (frame->is_valid() && frame->page_id() == page_id && frame->is_dirty()) {
             auto write_res = flush_page_wal(m_wal_manager, frame->page());
             if (write_res) write_res = m_disk_manager->write_page(frame->page());
             if (!write_res) {
-                // Keep trying to flush others but remember we failed
                 NEMO_LOG_ERROR("BufferPool", "Failed to flush page during flush_all");
                 return write_res;
             }
@@ -237,7 +330,7 @@ Result<void> BufferPool::flush_all() {
             m_stats.flushes.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    
+
     return Result<void>::success();
 }
 
@@ -255,6 +348,13 @@ Result<void> BufferPool::write_recovery_page(
     auto write_result = m_disk_manager->write_page_from_recovery(page);
     if (!write_result) return write_result;
     page.clear_dirty();
+    {
+        std::lock_guard<std::mutex> page_lock(m_page_table_mutex);
+        auto it = m_page_table.find(page_id);
+        if (it != m_page_table.end()) {
+            m_frames[it->second.value()]->set_dirty(false);
+        }
+    }
     return Result<void>::success();
 }
 

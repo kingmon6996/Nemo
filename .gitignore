@@ -103,3 +103,8 @@ bench_*.db
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# --- 8. Persistent Local Agent Instructions ---
+# Keep repository-specific agent mission and operating instructions local.
+AGENTS.md
+.agents/

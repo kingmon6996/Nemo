@@ -321,10 +321,25 @@ bool WALManager::should_wait_for_group_commit(
     return buffered_bytes < GROUP_COMMIT_SIZE;
 }
 
-void WALManager::execute_flush(bool wait_for_batch) {
+void WALManager::execute_flush(bool wait_for_batch, std::uint64_t target_lsn) {
     std::unique_lock<std::mutex> flush_lock(m_flush_mutex);
+    m_flush_cv.wait(flush_lock, [&]() {
+        if (m_failed.load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (target_lsn != 0 &&
+            m_flushed_lsn.load(std::memory_order_acquire) >= target_lsn) {
+            return true;
+        }
+        return !m_flush_in_progress;
+    });
+
     if (m_failed.load(std::memory_order_acquire)) {
         throw std::runtime_error("WAL manager is in a failed state.");
+    }
+    if (target_lsn != 0 &&
+        m_flushed_lsn.load(std::memory_order_acquire) >= target_lsn) {
+        return;
     }
 
     if (wait_for_batch && m_mode == DurabilityMode::Normal) {
@@ -339,13 +354,34 @@ void WALManager::execute_flush(bool wait_for_batch) {
             }
         }
         if (should_wait) {
+            flush_lock.unlock();
             std::this_thread::sleep_until(deadline);
+            flush_lock.lock();
+            m_flush_cv.wait(flush_lock, [&]() {
+                if (m_failed.load(std::memory_order_acquire)) {
+                    return true;
+                }
+                if (target_lsn != 0 &&
+                    m_flushed_lsn.load(std::memory_order_acquire) >= target_lsn) {
+                    return true;
+                }
+                return !m_flush_in_progress;
+            });
+            if (m_failed.load(std::memory_order_acquire)) {
+                throw std::runtime_error("WAL manager is in a failed state.");
+            }
+            if (target_lsn != 0 &&
+                m_flushed_lsn.load(std::memory_order_acquire) >= target_lsn) {
+                return;
+            }
         }
     }
 
     {
         std::lock_guard<std::mutex> append_lock(m_append_mutex);
-        if (m_buffer_last_lsn == 0) return;
+        if (m_buffer_last_lsn == 0) {
+            return;
+        }
         m_flush_first_lsn = m_buffer_first_lsn;
         m_flush_last_lsn = m_buffer_last_lsn;
         m_buffer_first_lsn = 0;
@@ -353,6 +389,12 @@ void WALManager::execute_flush(bool wait_for_batch) {
         m_first_buffered_at = {};
         m_buffer->swap(m_flush_buffer);
     }
+
+    m_flush_in_progress = true;
+    const std::uint64_t batch_first_lsn = m_flush_first_lsn;
+    const std::uint64_t batch_last_lsn = m_flush_last_lsn;
+    const std::size_t batch_bytes = m_flush_buffer.size();
+    flush_lock.unlock();
 
     try {
         roll_segment_if_needed();
@@ -367,29 +409,40 @@ void WALManager::execute_flush(bool wait_for_batch) {
             m_before_segment_flush_for_testing();
         }
         m_current_segment->flush();
+
+        flush_lock.lock();
         auto& range = m_segment_lsn_ranges[m_current_segment_id];
-        if (range.first == 0) range.first = m_flush_first_lsn;
-        range.second = m_flush_last_lsn;
-        m_wal_size_bytes.fetch_add(
-            m_flush_buffer.size(), std::memory_order_relaxed);
-        m_flushed_lsn.store(m_flush_last_lsn, std::memory_order_release);
+        if (range.first == 0) range.first = batch_first_lsn;
+        range.second = batch_last_lsn;
+        m_wal_size_bytes.fetch_add(batch_bytes, std::memory_order_relaxed);
+        m_flushed_lsn.store(batch_last_lsn, std::memory_order_release);
         m_flush_first_lsn = 0;
         m_flush_last_lsn = 0;
         m_flush_buffer.clear();
+        m_flush_in_progress = false;
+        flush_lock.unlock();
+        m_flush_cv.notify_all();
     } catch (...) {
+        flush_lock.lock();
+        m_flush_in_progress = false;
         m_failed.store(true, std::memory_order_release);
+        flush_lock.unlock();
+        m_flush_cv.notify_all();
         throw;
     }
 }
 
 void WALManager::flush() {
-    execute_flush(false);
+    execute_flush(false, 0);
 }
 
 void WALManager::truncate_before(LSN first_required_lsn) {
     flush();
     const auto cutoff = first_required_lsn.value();
-    std::lock_guard<std::mutex> flush_lock(m_flush_mutex);
+    std::unique_lock<std::mutex> flush_lock(m_flush_mutex);
+    m_flush_cv.wait(flush_lock, [&]() {
+        return !m_flush_in_progress || m_failed.load(std::memory_order_acquire);
+    });
     std::lock_guard<std::mutex> append_lock(m_append_mutex);
     if (m_failed.load(std::memory_order_acquire)) {
         throw std::runtime_error("WAL manager is in a failed state.");
@@ -423,12 +476,15 @@ void WALManager::flush_up_to(LSN target_lsn) {
     const auto target_value = target_lsn.value();
     if (target_value == 0) return;
 
-    if (target_value >= m_next_lsn.load(std::memory_order_acquire)) {
-        throw std::invalid_argument("Cannot flush an LSN that has not been appended.");
+    const auto next_val = m_next_lsn.load(std::memory_order_acquire);
+    if (target_value >= next_val) {
+        throw std::invalid_argument(
+            "Cannot flush an LSN that has not been appended (target=" +
+            std::to_string(target_value) + ", next=" + std::to_string(next_val) + ").");
     }
 
     while (m_flushed_lsn.load(std::memory_order_acquire) < target_value) {
-        execute_flush(true);
+        execute_flush(true, target_value);
     }
 }
 

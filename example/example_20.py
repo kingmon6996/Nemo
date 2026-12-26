@@ -32,8 +32,8 @@ def main():
 
                 print("\n[2] Ingesting arrays and dictionary mappings...")
                 records = [
-                    ("worker-01", "[8080, 8081, 9092]", '{"zone": "us-east-1a", "instance": "c6g.xlarge"}'),
-                    ("worker-02", "[8080, 8082, 9092]", '{"zone": "us-east-1b", "instance": "c6g.xlarge"}'),
+                    ("worker-01", [8080, 8081, 9092], {"zone": "us-east-1a", "instance": "c6g.xlarge"}),
+                    ("worker-02", [8080, 8082, 9092], {"zone": "us-east-1b", "instance": "c6g.xlarge"}),
                 ]
                 conn.executemany("INSERT INTO cluster_nodes (node_name, ports, config_tags) VALUES (?, ?, ?);", records)
 

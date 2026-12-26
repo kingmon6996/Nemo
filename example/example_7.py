@@ -101,9 +101,8 @@ def main():
                 print(f"       - ID #{row[0]}: {row[1]} | Amount: ${row[2]:.2f}")
 
     # Clean up local database file
-        try:
-        except OSError:
-            pass
+        import shutil
+        shutil.rmtree(f".nemo/{DB_NAME}", ignore_errors=True)
 
     print("\n[PASS] Example 7 completed successfully!\n")
 

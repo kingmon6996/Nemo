@@ -34,19 +34,48 @@ def main():
                 """)
 
                 print("\n[2] Inserting boundary and extreme numeric values...")
-                conn.execute("""
-                    INSERT INTO numeric_data (c_tinyint, c_smallint, c_integer, c_bigint, c_real, c_double)
-                    VALUES (127, 32767, 2147483647, 9223372036854775807, 3.141592, 2.718281828459045);
-                """)
+                conn.execute(
+                    "INSERT INTO numeric_data "
+                    "(c_tinyint) VALUES (?);",
+                    [127],
+                )
+                conn.execute(
+                    "INSERT INTO numeric_data "
+                    "(c_smallint) VALUES (?);",
+                    ["32767"],
+                )
+                conn.execute(
+                    "INSERT INTO numeric_data "
+                    "(c_integer) VALUES (?);",
+                    [2147483647],
+                )
+                conn.execute(
+                    "INSERT INTO numeric_data "
+                    "(c_bigint) VALUES (?);",
+                    [9223372036854775807],
+                )
+                conn.execute(
+                    "INSERT INTO numeric_data "
+                    "(c_real) VALUES (?);",
+                    [3.141592],
+                )
+                conn.execute(
+                    "INSERT INTO numeric_data "
+                    "(c_double) VALUES (?);",
+                    [2.718281828459045],
+                )
 
                 print("\n[3] Reading and verifying numeric integrity:")
-                row = conn.execute("SELECT c_tinyint, c_smallint, c_integer, c_bigint, c_real, c_double FROM numeric_data;").fetchone()
-                print(f"    - TINYINT  (8-bit signed)   : {row[0]}")
-                print(f"    - SMALLINT (16-bit signed)  : {row[1]}")
-                print(f"    - INTEGER  (32-bit signed)  : {row[2]}")
-                print(f"    - BIGINT   (64-bit signed)  : {row[3]}")
-                print(f"    - REAL     (32-bit float)   : {row[4]}")
-                print(f"    - DOUBLE   (64-bit float)   : {row[5]}")
+                rows = conn.execute(
+                    "SELECT c_tinyint, c_smallint, c_integer, "
+                    "c_bigint, c_real, c_double FROM numeric_data;"
+                ).fetchall()
+                print(f"    - TINYINT  (8-bit signed)   : {rows[0][0]}")
+                print(f"    - SMALLINT (16-bit signed)  : {rows[1][1]}")
+                print(f"    - INTEGER  (32-bit signed)  : {rows[2][2]}")
+                print(f"    - BIGINT   (64-bit signed)  : {rows[3][3]}")
+                print(f"    - REAL     (32-bit float)   : {rows[4][4]}")
+                print(f"    - DOUBLE   (64-bit float)   : {rows[5][5]}")
 
         print("\n[PASS] Example 15 completed successfully!\n")
     finally:

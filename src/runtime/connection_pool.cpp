@@ -40,16 +40,21 @@ std::shared_ptr<ConnectionLease> ConnectionPool::acquire(std::chrono::millisecon
 }
 
 void ConnectionPool::release(std::shared_ptr<Connection> conn) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_shutdown) {
-        m_manager->close_connection(conn->id());
-        return;
+    bool should_notify = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_shutdown) {
+            m_manager->close_connection(conn->id());
+            return;
+        }
+        conn->set_state(ConnectionState::IDLE);
+        should_notify = (m_active_count >= m_max_connections) || m_idle_connections.empty();
+        m_idle_connections.push_back(std::move(conn));
+        m_active_count--;
     }
-    
-    conn->set_state(ConnectionState::IDLE);
-    m_idle_connections.push_back(std::move(conn));
-    m_active_count--;
-    m_cv.notify_one();
+    if (should_notify) {
+        m_cv.notify_one();
+    }
 }
 
 void ConnectionPool::shutdown() {

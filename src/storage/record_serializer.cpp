@@ -8,117 +8,187 @@
 namespace nemo::storage {
 
 
-std::vector<std::byte> RecordSerializer::serialize(const Record& record, const TupleLayout& layout) {
-    if (record.field_count() != layout.column_count()) {
+namespace {
+
+template <typename T>
+inline void write_fixed_le(std::byte* dst, T val) noexcept {
+    if constexpr (std::endian::native == std::endian::big) {
+        auto* p = reinterpret_cast<std::uint8_t*>(&val);
+        for (std::size_t i = 0; i < sizeof(T) / 2; ++i) {
+            std::swap(p[i], p[sizeof(T) - 1 - i]);
+        }
+    }
+    std::memcpy(dst, &val, sizeof(T));
+}
+
+} // namespace
+
+std::pair<std::uint32_t, std::uint32_t> RecordSerializer::append_fields_into(
+                                      std::span<const types::Value> fields,
+                                      const TupleLayout& layout,
+                                      std::vector<std::byte>& buffer) {
+    const std::size_t col_count = layout.column_count();
+    if (fields.size() != col_count) {
         throw std::invalid_argument("Record field count does not match layout");
     }
 
-    std::vector<std::byte> buffer;
-    
+    const std::size_t base_offset = buffer.size();
+
     bool has_nulls = false;
-    for (std::size_t i = 0; i < record.field_count(); ++i) {
-        if (record.field(i).is_null()) {
+    std::size_t est_var_bytes = 0;
+    const bool has_varlen = layout.variable_count() > 0;
+    for (std::size_t i = 0; i < col_count; ++i) {
+        const auto& f = fields[i];
+        if (f.is_null()) {
             has_nulls = true;
-            break;
+        } else if (layout.column(i).fixed_length == 0) {
+            const auto t = f.type();
+            if (t == types::TypeID::Text || t == types::TypeID::VarChar || t == types::TypeID::Char) {
+                est_var_bytes += f.get<std::string>().size();
+            } else if (t == types::TypeID::Bytea) {
+                est_var_bytes += f.get<std::vector<std::uint8_t>>().size();
+            } else {
+                est_var_bytes += 32;
+            }
         }
     }
-    
-    bool has_varlen = layout.variable_count() > 0;
 
-    // 1. Write Header placeholder
-    std::size_t header_offset = 0;
-    buffer.resize(sizeof(RecordHeader), std::byte{0});
-    
-    // 2. Write NULL Bitmap if needed
+    const std::size_t null_bitmap_bytes = has_nulls ? ((col_count + 7) / 8) : 0;
+    const std::size_t var_offsets_bytes = has_varlen ? (layout.variable_count() * sizeof(std::uint32_t)) : 0;
+    const std::size_t fixed_area_rel = sizeof(RecordHeader) + null_bitmap_bytes;
+    const std::size_t var_offset_array_rel = fixed_area_rel + layout.fixed_part_size();
+    const std::size_t var_data_rel = var_offset_array_rel + var_offsets_bytes;
+
+    if (buffer.capacity() < base_offset + var_data_rel + est_var_bytes) {
+        buffer.reserve(std::max(buffer.capacity() * 2, base_offset + var_data_rel + est_var_bytes));
+    }
+    buffer.resize(base_offset + var_data_rel, std::byte{0});
+
+    // 1. Write NULL bitmap in-place if needed
     if (has_nulls) {
-        std::size_t null_bitmap_bytes = (layout.column_count() + 7) / 8;
-        std::vector<std::byte> bitmap(null_bitmap_bytes, std::byte{0});
-        
-        for (std::size_t i = 0; i < layout.column_count(); ++i) {
-            if (record.field(i).is_null()) {
-                std::size_t byte_idx = i / 8;
-                std::size_t bit_idx = i % 8;
-                bitmap[byte_idx] |= static_cast<std::byte>(1 << bit_idx);
+        std::byte* bitmap = buffer.data() + base_offset + sizeof(RecordHeader);
+        for (std::size_t i = 0; i < col_count; ++i) {
+            if (fields[i].is_null()) {
+                bitmap[i / 8] |= static_cast<std::byte>(1 << (i % 8));
             }
         }
-        buffer.insert(buffer.end(), bitmap.begin(), bitmap.end());
     }
 
-    // 3. Write fixed-size fields
-    // Pre-allocate fixed area
-    std::size_t fixed_area_start = buffer.size();
-    buffer.insert(buffer.end(), layout.fixed_part_size(), std::byte{0});
-    
-    for (std::size_t i = 0; i < layout.column_count(); ++i) {
+    // 2. Write fixed-size fields in-place without temporary heap vectors
+    std::byte* fixed_ptr = buffer.data() + base_offset + fixed_area_rel;
+    for (std::size_t i = 0; i < col_count; ++i) {
         const auto& col = layout.column(i);
-        if (col.fixed_length > 0 && !record.field(i).is_null()) {
-            auto bytes = types::TypeSerializer::serialize(record.field(i));
-            if (bytes.size() != col.fixed_length) {
-                throw std::runtime_error("Fixed length serialization mismatch");
+        const auto& val = fields[i];
+        if (col.fixed_length == 0 || val.is_null()) continue;
+        std::byte* dst = fixed_ptr + col.offset;
+        switch (val.type()) {
+            case types::TypeID::Boolean:
+                if (col.fixed_length != 1) throw std::runtime_error("Fixed length serialization mismatch");
+                dst[0] = static_cast<std::byte>(val.get<bool>() ? 1 : 0);
+                break;
+            case types::TypeID::SmallInt:
+                if (col.fixed_length != sizeof(std::int16_t)) throw std::runtime_error("Fixed length serialization mismatch");
+                write_fixed_le(dst, val.get<std::int16_t>());
+                break;
+            case types::TypeID::Integer:
+                if (col.fixed_length != sizeof(std::int32_t)) throw std::runtime_error("Fixed length serialization mismatch");
+                write_fixed_le(dst, val.get<std::int32_t>());
+                break;
+            case types::TypeID::BigInt:
+                if (col.fixed_length != sizeof(std::int64_t)) throw std::runtime_error("Fixed length serialization mismatch");
+                write_fixed_le(dst, val.get<std::int64_t>());
+                break;
+            case types::TypeID::Real:
+                if (col.fixed_length != sizeof(float)) throw std::runtime_error("Fixed length serialization mismatch");
+                write_fixed_le(dst, val.get<float>());
+                break;
+            case types::TypeID::Double:
+                if (col.fixed_length != sizeof(double)) throw std::runtime_error("Fixed length serialization mismatch");
+                write_fixed_le(dst, val.get<double>());
+                break;
+            default: {
+                auto bytes = types::TypeSerializer::serialize(val);
+                if (bytes.size() != col.fixed_length) {
+                    throw std::runtime_error("Fixed length serialization mismatch");
+                }
+                std::memcpy(dst, bytes.data(), bytes.size());
+                break;
             }
-            std::memcpy(buffer.data() + fixed_area_start + col.offset, bytes.data(), bytes.size());
         }
     }
-    
-    // 4. Write variable-size fields
+
+    // 3. Write variable-size fields directly without temporary heap vectors for strings/bytes
     if (has_varlen) {
-        std::size_t var_offset_array_start = buffer.size();
-        
-        // Keep one offset per variable column, including null columns.
-        std::vector<std::byte> var_offsets(layout.variable_count() * sizeof(std::uint32_t),
-                                           std::byte{0});
-        buffer.insert(buffer.end(), var_offsets.begin(), var_offsets.end());
-        
         std::uint32_t var_idx = 0;
         std::uint32_t current_var_data_offset = 0;
-        
-        for (std::size_t i = 0; i < layout.column_count(); ++i) {
+
+        for (std::size_t i = 0; i < col_count; ++i) {
             const auto& col = layout.column(i);
-            if (col.fixed_length == 0) {
-                // Write offset to the offset array
-                std::uint32_t offset_val = current_var_data_offset;
-                
-                std::byte* ptr = buffer.data() + var_offset_array_start + (var_idx * 4);
-                if constexpr (std::endian::native == std::endian::big) {
-                    std::uint32_t swapped = offset_val;
-                    auto* p = reinterpret_cast<std::uint8_t*>(&swapped);
-                    std::swap(p[0], p[3]);
-                    std::swap(p[1], p[2]);
-                    std::memcpy(ptr, &swapped, 4);
+            if (col.fixed_length != 0) continue;
+
+            std::byte* off_ptr = buffer.data() + base_offset + var_offset_array_rel + (var_idx * 4);
+            write_fixed_le(off_ptr, current_var_data_offset);
+
+            const auto& val = fields[i];
+            if (!val.is_null()) {
+                const auto vt = val.type();
+                if (vt == types::TypeID::Char || vt == types::TypeID::VarChar || vt == types::TypeID::Text) {
+                    const auto& str = val.get<std::string>();
+                    if (!str.empty()) {
+                        const auto* bptr = reinterpret_cast<const std::byte*>(str.data());
+                        buffer.insert(buffer.end(), bptr, bptr + str.size());
+                        current_var_data_offset += static_cast<std::uint32_t>(str.size());
+                    }
+                } else if (vt == types::TypeID::Bytea) {
+                    const auto& b = val.get<std::vector<std::uint8_t>>();
+                    if (!b.empty()) {
+                        const auto* bptr = reinterpret_cast<const std::byte*>(b.data());
+                        buffer.insert(buffer.end(), bptr, bptr + b.size());
+                        current_var_data_offset += static_cast<std::uint32_t>(b.size());
+                    }
                 } else {
-                    std::memcpy(ptr, &offset_val, 4);
+                    auto bytes = types::TypeSerializer::serialize(val);
+                    if (!bytes.empty()) {
+                        const auto* bptr = reinterpret_cast<const std::byte*>(bytes.data());
+                        buffer.insert(buffer.end(), bptr, bptr + bytes.size());
+                        current_var_data_offset += static_cast<std::uint32_t>(bytes.size());
+                    }
                 }
-                
-                if (!record.field(i).is_null()) {
-                    auto bytes = types::TypeSerializer::serialize(record.field(i));
-                    const std::byte* bptr = reinterpret_cast<const std::byte*>(bytes.data());
-                    buffer.insert(buffer.end(), bptr, bptr + bytes.size());
-                    current_var_data_offset += static_cast<std::uint32_t>(bytes.size());
-                }
-                var_idx++;
             }
+            ++var_idx;
         }
     }
 
-    // Backfill header
+    // 4. Backfill header
+    const std::uint32_t rec_len = static_cast<std::uint32_t>(buffer.size() - base_offset);
     RecordHeader header;
-    header.size = static_cast<std::uint32_t>(buffer.size());
+    header.size = rec_len;
     header.set_has_nulls(has_nulls);
     header.set_has_varlen(has_varlen);
     header.set_varlen_offsets_include_nulls(has_varlen);
-    
-    // Convert endianness if necessary
+
     if constexpr (std::endian::native == std::endian::big) {
         auto* p32 = reinterpret_cast<std::uint8_t*>(&header.size);
         std::swap(p32[0], p32[3]);
         std::swap(p32[1], p32[2]);
-        
         auto* p16 = reinterpret_cast<std::uint8_t*>(&header.flags);
         std::swap(p16[0], p16[1]);
     }
-    
-    std::memcpy(buffer.data() + header_offset, &header, sizeof(RecordHeader));
-    
+
+    std::memcpy(buffer.data() + base_offset, &header, sizeof(RecordHeader));
+    return {static_cast<std::uint32_t>(base_offset), rec_len};
+}
+
+void RecordSerializer::serialize_fields_into(std::span<const types::Value> fields,
+                                             const TupleLayout& layout,
+                                             std::vector<std::byte>& buffer) {
+    buffer.clear();
+    (void)append_fields_into(fields, layout, buffer);
+}
+
+std::vector<std::byte> RecordSerializer::serialize(const Record& record, const TupleLayout& layout) {
+    std::vector<std::byte> buffer;
+    (void)append_fields_into(record.fields(), layout, buffer);
     return buffer;
 }
 

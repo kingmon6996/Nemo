@@ -117,9 +117,8 @@ def main():
             print("    Generated Physical Plan:\n" + "\n".join("      " + line for line in plan.splitlines()))
 
     # Clean up local database file
-        try:
-        except OSError:
-            pass
+        import shutil
+        shutil.rmtree(f".nemo/{DB_NAME}", ignore_errors=True)
 
     print("\n[PASS] Example 5 completed successfully!\n")
 

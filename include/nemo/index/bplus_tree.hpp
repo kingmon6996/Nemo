@@ -27,6 +27,9 @@ public:
 
     // Core operations
     Result<void> insert(const IndexKey& key, storage::RecordID record_id);
+
+    // Sorted bulk insertion keeping adjacent leaf pages cached across consecutive keys.
+    Result<void> insert_batch(std::vector<std::pair<IndexKey, storage::RecordID>> entries);
     
     // Returns true if deleted, false if not found
     Result<bool> remove(const IndexKey& key, storage::RecordID record_id);

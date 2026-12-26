@@ -135,13 +135,18 @@ bool CheckpointManager::perform_checkpoint() {
     if (m_wal_manager == nullptr || m_buffer_pool == nullptr) return false;
 
     try {
-        auto checkpoint_guard =
-            m_buffer_pool->disk_manager()->checkpoint_guard();
+        // Non-blocking fuzzy flush: flush dirty frames before acquiring the brief
+        // DiskManager checkpoint guard for header/master-record finalization.
         auto flush_result = m_buffer_pool->flush_all();
         if (!flush_result) return false;
-        auto disk_flush_result = m_buffer_pool->disk_manager()->flush();
-        if (!disk_flush_result) return false;
-        m_wal_manager->flush();
+
+        {
+            auto checkpoint_guard =
+                m_buffer_pool->disk_manager()->checkpoint_guard();
+            auto disk_flush_result = m_buffer_pool->disk_manager()->flush();
+            if (!disk_flush_result) return false;
+            m_wal_manager->flush();
+        }
 
         LogRecord begin_record(
             0, LogRecordType::CheckpointBegin, LSN::invalid());

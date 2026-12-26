@@ -36,12 +36,24 @@ public:
     
     // Calculates total usable free space (accounting for fragmentation/slots)
     std::size_t free_space() const;
+    std::uint32_t slot_count() const;
+    std::uint32_t live_record_count() const;
 
     // Record operations
+    Result<RecordID> insert(std::span<const std::byte> record_bytes);
     Result<RecordID> insert(const std::vector<std::byte>& record_bytes);
     Result<std::span<const std::byte>> get(const RecordID& id) const;
+    Result<std::span<std::byte>> get_mutable(const RecordID& id);
     Result<void> update(const RecordID& id, const std::vector<std::byte>& record_bytes);
+    Result<void> update(const RecordID& id, std::span<const std::byte> record_bytes);
     Result<void> erase(const RecordID& id);
+    void mark_dirty() { m_handle.mark_dirty(); }
+    std::span<const std::byte> raw_bytes() const { return m_handle.get().data(); }
+
+    // Direct slot iteration helper (returns true if slot is live and sets out_span).
+    bool get_slot_if_live(std::uint32_t slot_id, std::span<const std::byte>& out_span) const;
+    bool get_slot_mutable_if_live(std::uint32_t slot_id, std::span<std::byte>& out_span);
+    bool erase_slot_if_live(std::uint32_t slot_id);
 
     Result<void> compact();
     

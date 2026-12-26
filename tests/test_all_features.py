@@ -18,6 +18,7 @@ import os
 import shutil
 import asyncio
 import sys
+import threading
 
 # Ensure package directory is in sys.path
 sys.path.insert(0, os.path.abspath("package"))
@@ -214,6 +215,61 @@ class TestAllFeatures(unittest.TestCase):
         self.assertEqual(rows[3][0], 10)
         self.assertEqual(rows[4][0], 11)
 
+    def test_multi_row_insert_without_column_list(self):
+        self.conn.execute("CREATE TABLE multi_values (id INTEGER, name TEXT)")
+        result = self.conn.execute(
+            "INSERT INTO multi_values VALUES "
+            "(1, 'first row'), (2, 'second row')"
+        )
+
+        self.assertEqual(result.affected_rows, 2)
+        rows = self.conn.execute(
+            "SELECT id, name FROM multi_values ORDER BY id"
+        ).fetchall()
+        self.assertEqual(rows, [(1, "first row"), (2, "second row")])
+
+    def test_concurrent_executemany_preserves_uncommitted_rows(self):
+        self.conn.execute(
+            "CREATE TABLE concurrent_batches (id BIGINT, name TEXT)"
+        )
+        self.conn.execute(
+            "CREATE SEQUENCE concurrent_batches_seq START WITH 1000"
+        )
+        errors = []
+
+        def insert_batch(worker_id):
+            try:
+                with self.db.connect_sync() as connection:
+                    start, end = connection.allocate_id_range(
+                        "concurrent_batches_seq", 50
+                    )
+                    rows = [
+                        (row_id, f"worker-{worker_id}")
+                        for row_id in range(start, end + 1)
+                    ]
+                    connection.executemany(
+                        "INSERT INTO concurrent_batches (id, name) VALUES (?, ?)",
+                        rows,
+                    )
+            except Exception as error:
+                errors.append(error)
+
+        threads = [
+            threading.Thread(target=insert_batch, args=(worker_id,))
+            for worker_id in range(4)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(errors, [])
+        rows = self.conn.execute(
+            "SELECT id FROM concurrent_batches ORDER BY id"
+        ).fetchall()
+        self.assertEqual(len(rows), 200)
+        self.assertEqual(len({row[0] for row in rows}), 200)
+
     # =========================================================================
     # 7. Database-Managed Sequences & Range Allocation
     # =========================================================================
@@ -300,6 +356,66 @@ class TestAllFeatures(unittest.TestCase):
 
         asyncio.run(run_async())
         self.conn = self.db.connect_sync()
+
+    # =========================================================================
+    # 10. PreparedStatement & Paged-Only (>65,536 rows) Function/DML Regression
+    # =========================================================================
+    def test_prepared_statement_and_paged_functions(self):
+        self.conn.execute(
+            "CREATE TABLE paged_reg (id BIGINT PRIMARY KEY, region TEXT, score DOUBLE, js JSON, uu UUID)"
+        )
+        # Verify real PreparedStatement execution
+        stmt = self.conn.prepare(
+            "INSERT INTO paged_reg (id, region, score, js, uu) VALUES (?, ?, ?, ?, ?)"
+        )
+        stmt.execute((1, "North", 10.5, '{"region":"North","n":1}', "a0eebc99-9c0b-4ef8-bb6d-000000000001"))
+        self.assertEqual(self.conn.count("paged_reg"), 1)
+
+        # Exceed ROW_CACHE_CAP (65,536) to enter paged_only mode
+        regions = ["North", "South", "East", "West"]
+        rows = [
+            (
+                i,
+                regions[i % 4],
+                float(i % 100),
+                f'{{"region":"{regions[i % 4]}","n":{i}}}',
+                f"a0eebc99-9c0b-4ef8-bb6d-{i:012d}",
+            )
+            for i in range(2, 66002)
+        ]
+        self.conn.executemany(
+            "INSERT INTO paged_reg (id, region, score, js, uu) VALUES (?, ?, ?, ?, ?)",
+            rows,
+        )
+        self.assertEqual(self.conn.count("paged_reg"), 66001)
+
+        # Test previously failing 8 SQL functions on paged_only table
+        checks = [
+            "SELECT id, json_extract(js, '$.region') FROM paged_reg LIMIT 10;",
+            "SELECT id, current_date() FROM paged_reg LIMIT 5;",
+            "SELECT id, current_time() FROM paged_reg LIMIT 5;",
+            "SELECT id, now() FROM paged_reg LIMIT 5;",
+            "SELECT id, current_timestamp() FROM paged_reg LIMIT 5;",
+            "SELECT id, uuid_generate() FROM paged_reg LIMIT 5;",
+            "SELECT id, uuid_to_string(uu) FROM paged_reg LIMIT 5;",
+            "SELECT id, uuid_parse(uuid_to_string(uu)) FROM paged_reg LIMIT 5;",
+        ]
+        for sql in checks:
+            res = self.conn.execute(sql).fetchall()
+            self.assertGreater(len(res), 0, f"Empty result for: {sql}")
+
+        # Verify in-place UPDATE, bulk DELETE, SIMD aggregates, GROUP BY on paged_only
+        self.conn.execute("UPDATE paged_reg SET score = 99.0 WHERE region = 'North';")
+        agg = self.conn.execute("SELECT COUNT(*), MAX(score) FROM paged_reg;").fetchone()
+        self.assertEqual(agg[0], 66001)
+        self.assertAlmostEqual(float(agg[1]), 99.0, places=3)
+
+        gb = self.conn.execute("SELECT region, COUNT(*) FROM paged_reg GROUP BY region;").fetchall()
+        self.assertEqual(len(gb), 4)
+        self.assertEqual(sum(int(r[1]) for r in gb), 66001)
+
+        self.conn.execute("DELETE FROM paged_reg WHERE region = 'West';")
+        self.assertLess(self.conn.count("paged_reg"), 66001)
 
 
 if __name__ == "__main__":

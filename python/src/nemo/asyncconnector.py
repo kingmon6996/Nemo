@@ -17,7 +17,7 @@ import asyncio
 import logging
 import uuid
 from typing import Sequence, Optional, AsyncIterator
-from .logging import conn_logger, txn_logger, pool_logger, async_logger, QueryContext
+from .logging import conn_logger, txn_logger, pool_logger, async_logger, QueryContext, get_config
 
 class AsyncResult(AsyncIterator):
     def __init__(self, native_result, loop):
@@ -59,15 +59,25 @@ class AsyncResult(AsyncIterator):
         return self._native.statistics()
 
 class AsyncPreparedStatement:
+    __slots__ = ("_native", "_loop", "_conn_id", "_has_logging")
     def __init__(self, native_stmt, loop, conn_id: str):
         self._native = native_stmt
         self._loop = loop
         self._conn_id = conn_id
+        cfg = get_config()
+        self._has_logging = bool(cfg.query_logging or cfg.slow_query_threshold_ms is not None)
 
     async def execute(self, *parameters: object) -> AsyncResult:
-        with QueryContext("EXECUTE_PREPARED_ASYNC", "<prepared_statement>", parameters, self._conn_id, is_async=True):
-            native_result = await self._loop.run_in_executor(None, self._native.execute, parameters)
-            return AsyncResult(native_result, self._loop)
+        if len(parameters) == 1 and isinstance(parameters[0], (tuple, list)):
+            params = parameters[0]
+        else:
+            params = parameters
+        if self._has_logging:
+            with QueryContext("EXECUTE_PREPARED_ASYNC", "<prepared_statement>", params, self._conn_id, is_async=True):
+                native_result = await self._loop.run_in_executor(None, self._native.execute, params)
+                return AsyncResult(native_result, self._loop)
+        native_result = await self._loop.run_in_executor(None, self._native.execute, params)
+        return AsyncResult(native_result, self._loop)
 
 class AsyncTransaction:
     def __init__(self, connection):
@@ -132,10 +142,13 @@ class AsyncTransaction:
         return False
 
 class AsyncConnection:
+    __slots__ = ("_native", "_loop", "_id", "_has_logging")
     def __init__(self, native_conn, loop):
         self._native = native_conn
         self._loop = loop
-        self._id = uuid.uuid4().hex[:8]
+        cfg = get_config()
+        self._has_logging = bool(cfg.query_logging or cfg.slow_query_threshold_ms is not None)
+        self._id = uuid.uuid4().hex[:8] if self._has_logging else ""
         if conn_logger.isEnabledFor(logging.DEBUG):
             conn_logger.debug(f"Async Connection acquired", extra={"conn_id": self._id})
 

@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <vector>
 #include <thread>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -82,11 +83,70 @@ py::object value_to_py(const nemo::types::Value& v) {
 }
 
 nemo::types::Value py_to_value(py::handle obj) {
-    if (obj.is_none()) return nemo::types::Value();
+    PyObject* raw = obj.ptr();
+    if (!raw || raw == Py_None) return nemo::types::Value();
+    if (raw == Py_True) return nemo::types::Value(true);
+    if (raw == Py_False) return nemo::types::Value(false);
+    if (PyLong_CheckExact(raw)) {
+        int overflow = 0;
+        const long long val = PyLong_AsLongLongAndOverflow(raw, &overflow);
+        if (overflow == 0 && !PyErr_Occurred()) {
+            if (val >= std::numeric_limits<std::int16_t>::min() &&
+                val <= std::numeric_limits<std::int16_t>::max()) {
+                return nemo::types::Value(static_cast<std::int16_t>(val));
+            }
+            if (val >= std::numeric_limits<std::int32_t>::min() &&
+                val <= std::numeric_limits<std::int32_t>::max()) {
+                return nemo::types::Value(static_cast<std::int32_t>(val));
+            }
+            return nemo::types::Value(static_cast<std::int64_t>(val));
+        }
+        PyErr_Clear();
+    }
+    if (PyFloat_CheckExact(raw)) {
+        return nemo::types::Value(PyFloat_AS_DOUBLE(raw));
+    }
+    if (PyUnicode_CheckExact(raw)) {
+        Py_ssize_t len = 0;
+        const char* utf8 = PyUnicode_AsUTF8AndSize(raw, &len);
+        if (utf8) {
+            return nemo::types::Value(
+                std::string(utf8, static_cast<std::size_t>(len)),
+                nemo::types::TypeID::Text);
+        }
+        PyErr_Clear();
+    }
+    if (PyBytes_CheckExact(raw)) {
+        char* buf = nullptr;
+        Py_ssize_t len = 0;
+        if (PyBytes_AsStringAndSize(raw, &buf, &len) == 0 && buf) {
+            std::vector<std::uint8_t> buffer(
+                reinterpret_cast<const std::uint8_t*>(buf),
+                reinterpret_cast<const std::uint8_t*>(buf) + len);
+            return nemo::types::Value(std::move(buffer));
+        }
+        PyErr_Clear();
+    }
     if (py::isinstance<py::bool_>(obj)) return nemo::types::Value(obj.cast<bool>());
-    if (py::isinstance<py::int_>(obj)) return nemo::types::Value(obj.cast<std::int64_t>());
+    if (py::isinstance<py::int_>(obj)) {
+        const std::int64_t value = obj.cast<std::int64_t>();
+        if (value >= std::numeric_limits<std::int16_t>::min() &&
+            value <= std::numeric_limits<std::int16_t>::max()) {
+            return nemo::types::Value(static_cast<std::int16_t>(value));
+        }
+        if (value >= std::numeric_limits<std::int32_t>::min() &&
+            value <= std::numeric_limits<std::int32_t>::max()) {
+            return nemo::types::Value(static_cast<std::int32_t>(value));
+        }
+        return nemo::types::Value(value);
+    }
     if (py::isinstance<py::float_>(obj)) return nemo::types::Value(obj.cast<double>());
     if (py::isinstance<py::str>(obj)) return nemo::types::Value(obj.cast<std::string>(), nemo::types::TypeID::Text);
+    if (py::isinstance<py::bytes>(obj)) {
+        const std::string bytes = obj.cast<std::string>();
+        std::vector<std::uint8_t> buffer(bytes.begin(), bytes.end());
+        return nemo::types::Value(std::move(buffer));
+    }
     if (py::isinstance<py::list>(obj)) {
         py::list l = obj.cast<py::list>();
         nemo::types::Array arr(nemo::types::TypeID::Invalid);
@@ -152,6 +212,7 @@ inline PyObject* fast_val_to_py(const nemo::types::Value& v) {
         Py_INCREF(Py_None);
         return Py_None;
     }
+    try {
     switch (v.type()) {
         case nemo::types::TypeID::BigInt:
             return PyLong_FromLongLong(v.get<std::int64_t>());
@@ -288,6 +349,10 @@ inline PyObject* fast_val_to_py(const nemo::types::Value& v) {
         }
         default:
             return value_to_py(v).release().ptr();
+    }
+    } catch (const std::bad_variant_access&) {
+        std::string s = v.to_string();
+        return PyUnicode_FromStringAndSize(s.data(), s.size());
     }
 }
 
@@ -547,10 +612,12 @@ PYBIND11_MODULE(_nemo, m) {
 
     py::class_<Transaction>(m, "Transaction")
         .def("commit", [](Transaction& self) {
+            py::gil_scoped_release release;
             auto res = self.commit();
             if (!res) throw std::runtime_error("Commit failed");
         })
         .def("rollback", [](Transaction& self) {
+            py::gil_scoped_release release;
             auto res = self.rollback();
             if (!res) throw std::runtime_error("Rollback failed");
         })
@@ -572,14 +639,46 @@ PYBIND11_MODULE(_nemo, m) {
             auto res = self.bind(index, py_to_value(value));
             if (!res) throw std::runtime_error("Bind failed");
         })
-        .def("execute", [](PreparedStatement& self, py::object params) -> Result {
-            if (!params.is_none() && py::isinstance<py::sequence>(params)) {
-                auto seq = params.cast<py::sequence>();
-                for (std::size_t i = 0; i < seq.size(); ++i) {
-                    auto b_res = self.bind(i + 1, py_to_value(seq[i]));
-                    if (!b_res) {
-                        self.bind(i, py_to_value(seq[i]));
+        .def("execute", [](PreparedStatement& self, py::handle params) -> Result {
+            PyObject* p_raw = params.ptr();
+            if (p_raw && p_raw != Py_None) {
+                if (PyTuple_Check(p_raw)) {
+                    Py_ssize_t sz = PyTuple_GET_SIZE(p_raw);
+                    if (sz > 0) {
+                        std::vector<nemo::types::Value> values;
+                        values.reserve(static_cast<std::size_t>(sz));
+                        for (Py_ssize_t idx = 0; idx < sz; ++idx) {
+                            values.push_back(py_to_value(py::handle(PyTuple_GET_ITEM(p_raw, idx))));
+                        }
+                        py::gil_scoped_release release;
+                        auto res = self.execute_with(values);
+                        if (!res) throw std::runtime_error("Execute failed");
+                        return std::move(res.value());
                     }
+                } else if (PyList_Check(p_raw)) {
+                    Py_ssize_t sz = PyList_GET_SIZE(p_raw);
+                    if (sz > 0) {
+                        std::vector<nemo::types::Value> values;
+                        values.reserve(static_cast<std::size_t>(sz));
+                        for (Py_ssize_t idx = 0; idx < sz; ++idx) {
+                            values.push_back(py_to_value(py::handle(PyList_GET_ITEM(p_raw, idx))));
+                        }
+                        py::gil_scoped_release release;
+                        auto res = self.execute_with(values);
+                        if (!res) throw std::runtime_error("Execute failed");
+                        return std::move(res.value());
+                    }
+                } else if (py::isinstance<py::sequence>(params) && !py::isinstance<py::str>(params)) {
+                    auto seq = params.cast<py::sequence>();
+                    std::vector<nemo::types::Value> values;
+                    values.reserve(seq.size());
+                    for (std::size_t i = 0; i < seq.size(); ++i) {
+                        values.push_back(py_to_value(seq[i]));
+                    }
+                    py::gil_scoped_release release;
+                    auto res = self.execute_with(values);
+                    if (!res) throw std::runtime_error("Execute failed");
+                    return std::move(res.value());
                 }
             }
             py::gil_scoped_release release;
@@ -605,11 +704,12 @@ PYBIND11_MODULE(_nemo, m) {
                     Py_ssize_t sz = PyTuple_GET_SIZE(p_raw);
                     if (sz > 0) {
                         std::vector<nemo::types::Value> values;
-                        values.reserve(sz);
+                        values.reserve(static_cast<std::size_t>(sz));
                         for (Py_ssize_t idx = 0; idx < sz; ++idx) {
                             py::handle item(PyTuple_GET_ITEM(p_raw, idx));
                             values.push_back(py_to_value(item));
                         }
+                        py::gil_scoped_release release;
                         auto res = self.execute(sql, values);
                         if (!res) throw std::runtime_error("Execute failed");
                         return std::move(res.value());
@@ -618,21 +718,17 @@ PYBIND11_MODULE(_nemo, m) {
                     Py_ssize_t sz = PyList_GET_SIZE(p_raw);
                     if (sz > 0) {
                         std::vector<nemo::types::Value> values;
-                        values.reserve(sz);
+                        values.reserve(static_cast<std::size_t>(sz));
                         for (Py_ssize_t idx = 0; idx < sz; ++idx) {
                             py::handle item(PyList_GET_ITEM(p_raw, idx));
                             values.push_back(py_to_value(item));
                         }
+                        py::gil_scoped_release release;
                         auto res = self.execute(sql, values);
                         if (!res) throw std::runtime_error("Execute failed");
                         return std::move(res.value());
                     }
                 }
-            }
-            if (sql.size() < 2048) {
-                auto res = self.execute(sql);
-                if (!res) throw std::runtime_error("Execute failed");
-                return std::move(res.value());
             }
             py::gil_scoped_release release;
             auto res = self.execute(sql);
@@ -640,52 +736,112 @@ PYBIND11_MODULE(_nemo, m) {
             return std::move(res.value());
         }, py::arg("sql"), py::arg("parameters") = py::none(), py::arg("timeout") = 0.0)
         .def("flush", [](Connection& self) {
+            py::gil_scoped_release release;
             auto res = self.flush();
             if (!res) throw std::runtime_error("Flush failed");
         })
         .def("checkpoint", [](Connection& self) {
+            py::gil_scoped_release release;
             auto res = self.checkpoint();
             if (!res) throw std::runtime_error("Checkpoint failed");
         })
         .def("executemany", [](Connection& self, const std::string& sql, py::handle params_obj) {
-                    if (!params_obj || params_obj.is_none()) {
-                        return;
+            if (!params_obj || params_obj.is_none()) {
+                return;
             }
-                    if (!py::isinstance<py::sequence>(params_obj)) {
+            if (!py::isinstance<py::sequence>(params_obj)) {
                 throw std::runtime_error("executemany parameters must be a list or tuple of records");
             }
 
-                    auto to_values = [](py::handle h) {
-                        std::vector<nemo::types::Value> values;
-                        if (h.is_none()) {
-                            return values;
-                        }
-                        if (PyTuple_Check(h.ptr()) || PyList_Check(h.ptr()) || py::isinstance<py::sequence>(h)) {
-                            py::sequence seq = py::reinterpret_borrow<py::sequence>(h);
-                            values.reserve(py::len(seq));
-                            for (py::handle item : seq) {
-                                values.push_back(py_to_value(item));
-                            }
-                        } else {
-                            values.push_back(py_to_value(h));
-                        }
-                        return values;
-                    };
+            PyObject* seq_raw = params_obj.ptr();
+            const Py_ssize_t seq_len = PyList_Check(seq_raw)
+                ? PyList_GET_SIZE(seq_raw)
+                : (PyTuple_Check(seq_raw) ? PyTuple_GET_SIZE(seq_raw) : py::len(params_obj));
+            if (seq_len == 0) {
+                return;
+            }
 
-                    py::sequence seq = py::reinterpret_borrow<py::sequence>(params_obj);
-                    for (py::handle item : seq) {
-                        if (!item || item.is_none()) {
-                            continue;
-                }
-                        auto values = to_values(item);
-                        if (values.empty()) {
-                            continue;
-                        }
-                        auto res = self.execute(sql, values);
-                        if (!res) {
-                            throw std::runtime_error("Execute failed");
+            auto get_seq_item = [&](Py_ssize_t idx) -> PyObject* {
+                if (PyList_Check(seq_raw)) return PyList_GET_ITEM(seq_raw, idx);
+                if (PyTuple_Check(seq_raw)) return PyTuple_GET_ITEM(seq_raw, idx);
+                return nullptr;
+            };
+
+            bool fast_uniform = (PyList_Check(seq_raw) || PyTuple_Check(seq_raw));
+            std::size_t arity = 0;
+            std::size_t valid_rows = 0;
+            std::vector<nemo::types::Value> flat_values;
+            if (fast_uniform) {
+                for (Py_ssize_t i = 0; i < seq_len; ++i) {
+                    PyObject* item = get_seq_item(i);
+                    if (!item || item == Py_None) continue;
+                    const bool is_tuple = PyTuple_Check(item);
+                    const bool is_list = !is_tuple && PyList_Check(item);
+                    if (!is_tuple && !is_list) {
+                        fast_uniform = false;
+                        break;
+                    }
+                    const Py_ssize_t item_len = is_tuple
+                        ? PyTuple_GET_SIZE(item)
+                        : PyList_GET_SIZE(item);
+                    if (item_len == 0) continue;
+                    if (arity == 0) {
+                        arity = static_cast<std::size_t>(item_len);
+                        flat_values.reserve(static_cast<std::size_t>(seq_len) * arity);
+                    } else if (static_cast<std::size_t>(item_len) != arity) {
+                        fast_uniform = false;
+                        break;
+                    }
+                    PyObject** items_ptr = is_tuple
+                        ? reinterpret_cast<PyTupleObject*>(item)->ob_item
+                        : reinterpret_cast<PyListObject*>(item)->ob_item;
+                    for (Py_ssize_t j = 0; j < item_len; ++j) {
+                        flat_values.push_back(py_to_value(py::handle(items_ptr[j])));
+                    }
+                    ++valid_rows;
                 }
             }
+
+            if (fast_uniform && arity > 0 && valid_rows > 0) {
+                py::gil_scoped_release release;
+                auto res = self.execute_batch(
+                    sql,
+                    std::span<nemo::types::Value>(flat_values.data(), flat_values.size()),
+                    valid_rows,
+                    arity);
+                if (!res) throw std::runtime_error("Execute failed");
+                return;
+            }
+
+            auto to_values = [](py::handle h) {
+                std::vector<nemo::types::Value> values;
+                if (h.is_none()) {
+                    return values;
+                }
+                if (PyTuple_Check(h.ptr()) || PyList_Check(h.ptr()) || py::isinstance<py::sequence>(h)) {
+                    py::sequence seq = py::reinterpret_borrow<py::sequence>(h);
+                    values.reserve(py::len(seq));
+                    for (py::handle item : seq) {
+                        values.push_back(py_to_value(item));
+                    }
+                } else {
+                    values.push_back(py_to_value(h));
+                }
+                return values;
+            };
+
+            std::vector<std::vector<nemo::types::Value>> converted;
+            py::sequence seq = py::reinterpret_borrow<py::sequence>(params_obj);
+            converted.reserve(py::len(seq));
+            for (py::handle item : seq) {
+                if (!item || item.is_none()) continue;
+                auto values = to_values(item);
+                if (!values.empty()) converted.push_back(std::move(values));
+            }
+
+            py::gil_scoped_release release;
+            auto res = self.execute_batch(sql, converted);
+            if (!res) throw std::runtime_error("Execute failed");
         }, py::arg("sql"), py::arg("parameters_list"))
         .def("pop", [](Connection& self, const std::string& table_name, std::size_t count, const std::string& direction) -> py::object {
             auto* conn_impl = self.get_impl();
@@ -715,7 +871,15 @@ PYBIND11_MODULE(_nemo, m) {
                 PyList_SET_ITEM(py_list, i, t);
             }
             tbl->total_rows -= popped_count;
-            if (tbl->total_rows == 0) tbl->sample_rows.clear();
+            if (tbl->total_rows == 0) {
+                tbl->sample_rows.clear();
+                tbl->row_flags.clear();
+                tbl->storage_record_ids.clear();
+                tbl->page_ids.clear();
+                tbl->storage_tail_page = nemo::PageID{};
+                tbl->storage_root_page = nemo::PageID{};
+                tbl->paged_only = false;
+            }
 
             return py::reinterpret_steal<py::object>(py_list);
         }, py::arg("table_name"), py::arg("count") = 1, py::arg("direction") = "fifo")
@@ -742,12 +906,23 @@ PYBIND11_MODULE(_nemo, m) {
             std::unique_lock<std::shared_mutex> lock(tbl->mutex);
             std::size_t affected = tbl->total_rows;
             tbl->total_rows = 0;
-            conn_impl->cached_insert_template.valid = false;
-            auto trash = std::make_unique<std::vector<std::vector<nemo::types::Value>>>();
-            trash->swap(tbl->sample_rows);
-            std::thread([to_delete = std::move(trash)]() mutable {
-                to_delete->clear();
-            }).detach();
+            tbl->row_flags.clear();
+            tbl->storage_record_ids.clear();
+            tbl->page_ids.clear();
+            tbl->storage_tail_page = nemo::PageID{};
+            tbl->storage_root_page = nemo::PageID{};
+            tbl->paged_only = false;
+            tbl->page_cache_current = true;
+            conn_impl->clear_insert_templates();
+            if (tbl->sample_rows.size() > 16384) {
+                auto trash = std::make_unique<std::vector<std::vector<nemo::types::Value>>>();
+                trash->swap(tbl->sample_rows);
+                std::thread([to_delete = std::move(trash)]() mutable {
+                    to_delete->clear();
+                }).detach();
+            } else {
+                tbl->sample_rows.clear();
+            }
             return affected;
         }, py::arg("table_name"))
         .def("explain", [](Connection& self, const std::string& sql) -> std::string {
@@ -811,6 +986,43 @@ PYBIND11_MODULE(_nemo, m) {
                 }
             }
 
+            if (tbl->paged_only) {
+                std::size_t n_rows = tbl->total_rows;
+                if (limit > 0 && limit < n_rows) n_rows = limit;
+                std::vector<std::vector<nemo::types::Value>> paged_rows;
+                paged_rows.reserve(n_rows);
+                auto scan_res = nemo::api::state_storage::scan_paged_rows(
+                    *conn_impl->shared_state, *tbl, n_rows,
+                    [&](std::size_t, const std::vector<nemo::types::Value>& row) {
+                        paged_rows.push_back(row);
+                        return paged_rows.size() < n_rows;
+                    });
+                if (!scan_res) throw std::runtime_error("Failed to scan paged rows");
+                if (col_indices.empty() && !paged_rows.empty()) {
+                    for (std::size_t i = 0; i < paged_rows.front().size(); ++i) {
+                        col_indices.push_back(i);
+                        col_names.push_back("col_" + std::to_string(i));
+                    }
+                }
+                const std::size_t actual_rows = paged_rows.size();
+                for (std::size_t c = 0; c < col_indices.size(); ++c) {
+                    const std::size_t c_idx = col_indices[c];
+                    PyObject* py_list = PyList_New(static_cast<Py_ssize_t>(actual_rows));
+                    for (std::size_t out_r = 0; out_r < actual_rows; ++out_r) {
+                        PyObject* py_val;
+                        if (c_idx < paged_rows[out_r].size()) {
+                            py_val = fast_val_to_py(paged_rows[out_r][c_idx]);
+                        } else {
+                            Py_INCREF(Py_None);
+                            py_val = Py_None;
+                        }
+                        PyList_SET_ITEM(py_list, static_cast<Py_ssize_t>(out_r), py_val);
+                    }
+                    result[py::str(col_names[c])] = py::reinterpret_steal<py::object>(py_list);
+                }
+                return result;
+            }
+
             const auto& srows = tbl->sample_rows;
             const std::size_t total_srows = srows.size();
 
@@ -853,22 +1065,27 @@ PYBIND11_MODULE(_nemo, m) {
             return std::move(res.value());
         })
         .def("commit", [](Connection& self) {
+            py::gil_scoped_release release;
             auto res = self.commit();
             if (!res) throw std::runtime_error("Commit failed");
         })
         .def("rollback", [](Connection& self) {
+            py::gil_scoped_release release;
             auto res = self.rollback();
             if (!res) throw std::runtime_error("Rollback failed");
         })
         .def("flush", [](Connection& self) {
+            py::gil_scoped_release release;
             auto res = self.flush();
             if (!res) throw std::runtime_error("Flush failed");
         })
         .def("checkpoint", [](Connection& self) {
+            py::gil_scoped_release release;
             auto res = self.checkpoint();
             if (!res) throw std::runtime_error("Checkpoint failed");
         })
         .def("begin", [](Connection& self) -> Transaction {
+            py::gil_scoped_release release;
             auto res = self.begin();
             if (!res) throw std::runtime_error("Begin failed");
             return std::move(res.value());

@@ -48,6 +48,7 @@ public:
     Result<void> deallocate_page(PageID page_id);
 
     Result<void> flush();
+    Result<std::uint64_t> truncate_unused_tail_pages();
     Result<void> reload_after_recovery();
     std::unique_lock<std::recursive_mutex> checkpoint_guard() {
         return std::unique_lock<std::recursive_mutex>(m_write_mutex);

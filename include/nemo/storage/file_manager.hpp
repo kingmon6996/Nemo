@@ -29,10 +29,12 @@ public:
     Result<void> read(std::uint64_t offset, std::span<std::byte> buffer);
     Result<void> write(std::uint64_t offset, std::span<const std::byte> buffer);
     Result<void> flush();
+    Result<void> truncate(std::uint64_t new_size);
 
     Result<std::uint64_t> file_size() const;
 
 private:
+    std::filesystem::path m_path;
     mutable std::fstream m_file;
     mutable std::mutex m_mutex;
     bool m_is_open{false};

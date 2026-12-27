@@ -29,7 +29,8 @@ std::uint32_t crc32_update(std::uint32_t crc, const std::uint8_t* buf, std::size
 
 std::uint32_t compute_record_checksum(
     LSN lsn, transaction::TransactionID txn_id, LSN prev_lsn,
-    LSN undo_next_lsn, LogRecordType type, const std::vector<std::uint8_t>& payload) noexcept {
+    LSN undo_next_lsn, LogRecordType type,
+    std::span<const std::uint8_t> payload) noexcept {
     std::uint8_t header_buf[LogRecord::HEADER_SIZE - 4];
     std::uint64_t lsn_val = lsn.value();
     std::uint64_t prev_lsn_val = prev_lsn.value();
@@ -68,14 +69,20 @@ bool LogRecord::verify_checksum() const {
         m_lsn, m_txn_id, m_prev_lsn, m_undo_next_lsn, m_type, m_payload);
 }
 
-void LogRecord::serialize(std::vector<std::uint8_t>& out) const {
-    // Ensure checksum is up to date
-    const_cast<LogRecord*>(this)->calculate_checksum();
+void LogRecord::serialize_raw(std::vector<std::uint8_t>& out,
+                              LSN lsn,
+                              transaction::TransactionID txn_id,
+                              LSN prev_lsn,
+                              LSN undo_next_lsn,
+                              LogRecordType type,
+                              std::span<const std::uint8_t> payload) {
+    const std::uint32_t checksum = compute_record_checksum(
+        lsn, txn_id, prev_lsn, undo_next_lsn, type, payload);
 
-    std::uint64_t lsn_val = m_lsn.value();
-    std::uint64_t prev_lsn_val = m_prev_lsn.value();
-    std::uint64_t undo_next_lsn_val = m_undo_next_lsn.value();
-    std::uint32_t payload_len = get_payload_size();
+    std::uint64_t lsn_val = lsn.value();
+    std::uint64_t prev_lsn_val = prev_lsn.value();
+    std::uint64_t undo_next_lsn_val = undo_next_lsn.value();
+    std::uint32_t payload_len = static_cast<std::uint32_t>(payload.size());
 
     const std::size_t old_size = out.size();
     out.resize(old_size + HEADER_SIZE + payload_len);
@@ -86,16 +93,21 @@ void LogRecord::serialize(std::vector<std::uint8_t>& out) const {
     };
 
     write(&lsn_val, sizeof(lsn_val));
-    write(&m_txn_id, sizeof(m_txn_id));
+    write(&txn_id, sizeof(txn_id));
     write(&prev_lsn_val, sizeof(prev_lsn_val));
     write(&undo_next_lsn_val, sizeof(undo_next_lsn_val));
-    write(&m_type, sizeof(m_type));
+    write(&type, sizeof(type));
     write(&payload_len, sizeof(payload_len));
-    write(&m_checksum, sizeof(m_checksum));
+    write(&checksum, sizeof(checksum));
 
     if (payload_len > 0) {
-        std::memcpy(dst, m_payload.data(), payload_len);
+        std::memcpy(dst, payload.data(), payload_len);
     }
+}
+
+void LogRecord::serialize(std::vector<std::uint8_t>& out) const {
+    const_cast<LogRecord*>(this)->calculate_checksum();
+    serialize_raw(out, m_lsn, m_txn_id, m_prev_lsn, m_undo_next_lsn, m_type, m_payload);
 }
 
 std::size_t LogRecord::deserialize(const std::uint8_t* data, std::size_t size) {

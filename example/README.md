@@ -1,10 +1,10 @@
 # Nemo Python SDK Examples Guide
 
-This directory contains **50 comprehensive, self-contained executable examples** covering every operational capability, relational feature, SQL function, concurrency model, and analytical pipeline in the **Nemo** database engine (`nemo-py`).
+This directory contains **59 comprehensive, self-contained executable examples** covering every operational capability, relational feature, SQL function, concurrency model, and analytical pipeline in the **Nemo** database engine (`nemo-py`).
 
 ---
 
-## Complete Index of Examples (1 – 50)
+## Complete Index of Examples (1 – 59)
 
 ### Category 1: Core Operations & Table Schemas
 | Example | Topic / Feature Demonstrated | Run Command |
@@ -98,6 +98,13 @@ This directory contains **50 comprehensive, self-contained executable examples**
 | **`example_55.py`** | Zero-copy schema evolution (`ALTER TABLE ADD/DROP/RENAME COLUMN/TABLE`), lightweight virtual views (`CREATE/REPLACE/DROP VIEW`), and adaptive secondary indexing. | `python example/example_55.py` |
 | **`example_56.py`** | Microsecond savepoints, nested transaction checkpoints, and partial rollbacks (`SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT`, `txn.savepoint()`). | `python example/example_56.py` |
 
+### Category 10: Adaptive Workers, Durability Modes & Storage Reclamation
+| Example | Topic / Feature Demonstrated | Run Command |
+| :--- | :--- | :--- |
+| **`example_57.py`** | Demand-driven adaptive worker threads (`min_workers=1`, `max_workers`), lazy connection pooling (`min_connections=1`, `max_connections`), and live `db._db.statistics()`. | `python example/example_57.py` |
+| **`example_58.py`** | Configurable WAL durability modes (`full`, `normal`, `off`) and direct `CompiledInsertPlan`-bound `PreparedStatement` single-writer throughput. | `python example/example_58.py` |
+| **`example_59.py`** | Active WAL segment rotation & truncation on `db.checkpoint()`, compact on-disk row format, and trailing-page reclamation via SQL `VACUUM`. | `python example/example_59.py` |
+
 ---
 
 ## Running the Examples
@@ -117,6 +124,6 @@ python example/example_20.py
 python example/example_40.py
 python example/example_50.py
 
-# Run all 56 examples sequentially
+# Run all 59 examples sequentially
 python -c "import subprocess, sys; [subprocess.run([sys.executable, f'example/example_{i}.py'], check=True) for i in range(1, 57)]"
 ```

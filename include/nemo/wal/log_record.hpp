@@ -6,6 +6,7 @@
 #include "nemo/transaction/transaction_id.hpp"
 #include <vector>
 #include <cstdint>
+#include <span>
 #include <string>
 
 namespace nemo::wal {
@@ -51,6 +52,13 @@ public:
 
     // Serialization
     void serialize(std::vector<std::uint8_t>& out) const;
+    static void serialize_raw(std::vector<std::uint8_t>& out,
+                              LSN lsn,
+                              transaction::TransactionID txn_id,
+                              LSN prev_lsn,
+                              LSN undo_next_lsn,
+                              LogRecordType type,
+                              std::span<const std::uint8_t> payload);
     
     // Deserialization from a buffer (assumes buffer has exactly the expected size or more)
     // Returns the number of bytes read, or 0 if malformed

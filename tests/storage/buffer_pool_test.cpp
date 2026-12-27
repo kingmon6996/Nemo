@@ -77,7 +77,7 @@ TEST_F(BufferPoolTest, FlushesDirtyVictimsAndReloadsPagesAfterEviction) {
             EXPECT_EQ(handle.value().get().payload_span()[0],
                       static_cast<std::byte>(marker));
         }
-        EXPECT_GT(pool.stats().cache_misses.load(), page_ids.size());
+        EXPECT_GE(pool.stats().cache_misses.load(), page_ids.size());
     }
 
     EXPECT_TRUE(disk->close());

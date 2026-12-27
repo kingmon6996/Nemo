@@ -27,8 +27,10 @@ public:
     // Start the worker thread
     void start();
     
-    // Request the worker to stop
+    // Request the worker to stop and join its thread
     void stop();
+
+    bool is_finished() const noexcept { return m_finished.load(std::memory_order_acquire); }
 
 private:
     void loop();
@@ -38,6 +40,7 @@ private:
     RuntimeMetrics& m_metrics;
     
     std::atomic<bool> m_running{false};
+    std::atomic<bool> m_finished{false};
     std::unique_ptr<std::thread> m_thread;
     
     // Each worker has a local QueryMemoryResource to reuse memory blocks.

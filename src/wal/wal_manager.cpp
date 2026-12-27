@@ -124,22 +124,25 @@ WALManager::WALManager(const std::string& wal_directory, DurabilityMode mode,
             }
             segment_last_lsn = last_lsn;
             if (record.get_txn_id() != 0) {
-                m_transaction_last_lsn[record.get_txn_id()] = record.get_lsn();
                 m_max_transaction_id = std::max(
                     m_max_transaction_id, record.get_txn_id());
-                if (record.get_type() == LogRecordType::TxnBegin) {
-                    m_active_transactions[record.get_txn_id()] = {
-                        record.get_txn_id(), record.get_lsn().value(),
-                        record.get_lsn().value()};
-                } else {
-                    auto active = m_active_transactions.find(record.get_txn_id());
-                    if (active != m_active_transactions.end()) {
-                        active->second.last_lsn = record.get_lsn().value();
+                if (record.get_type() != LogRecordType::InsertAutoCommit) {
+                    m_transaction_last_lsn[record.get_txn_id()] = record.get_lsn();
+                    if (record.get_type() == LogRecordType::TxnBegin) {
+                        m_active_transactions[record.get_txn_id()] = {
+                            record.get_txn_id(), record.get_lsn().value(),
+                            record.get_lsn().value()};
+                    } else {
+                        auto active = m_active_transactions.find(record.get_txn_id());
+                        if (active != m_active_transactions.end()) {
+                            active->second.last_lsn = record.get_lsn().value();
+                        }
                     }
-                }
-                if (record.get_type() == LogRecordType::TxnCommit ||
-                    record.get_type() == LogRecordType::TxnEnd) {
-                    m_active_transactions.erase(record.get_txn_id());
+                    if (record.get_type() == LogRecordType::TxnCommit ||
+                        record.get_type() == LogRecordType::TxnEnd) {
+                        m_active_transactions.erase(record.get_txn_id());
+                        m_transaction_last_lsn.erase(record.get_txn_id());
+                    }
                 }
             } else if (record.get_type() == LogRecordType::CheckpointEnd) {
                 const auto checkpoint =
@@ -235,23 +238,68 @@ LSN WALManager::append_locked(LogRecord& record) {
     m_buffer_last_lsn = assigned_value;
     m_next_lsn.store(assigned_value + 1, std::memory_order_release);
     if (txn_id != 0) {
-        m_transaction_last_lsn[txn_id] = assigned_lsn;
         m_max_transaction_id = std::max(m_max_transaction_id, txn_id);
-        if (record.get_type() == LogRecordType::TxnBegin) {
-            m_active_transactions[txn_id] = {
-                txn_id, assigned_value, assigned_value};
-        } else {
-            auto active = m_active_transactions.find(txn_id);
-            if (active != m_active_transactions.end()) {
-                active->second.last_lsn = assigned_value;
+        if (record.get_type() != LogRecordType::InsertAutoCommit) {
+            m_transaction_last_lsn[txn_id] = assigned_lsn;
+            if (record.get_type() == LogRecordType::TxnBegin) {
+                m_active_transactions[txn_id] = {
+                    txn_id, assigned_value, assigned_value};
+            } else {
+                auto active = m_active_transactions.find(txn_id);
+                if (active != m_active_transactions.end()) {
+                    active->second.last_lsn = assigned_value;
+                }
             }
-        }
-        if (record.get_type() == LogRecordType::TxnCommit ||
-            record.get_type() == LogRecordType::TxnEnd) {
-            m_active_transactions.erase(txn_id);
+            if (record.get_type() == LogRecordType::TxnCommit ||
+                record.get_type() == LogRecordType::TxnEnd) {
+                m_active_transactions.erase(txn_id);
+                m_transaction_last_lsn.erase(txn_id);
+            }
         }
     }
     return assigned_lsn;
+}
+
+LSN WALManager::append_autocommit(transaction::TransactionID txn_id,
+                                  std::span<const std::uint8_t> payload) {
+    const std::size_t record_size = LogRecord::HEADER_SIZE + payload.size();
+    if (record_size > m_buffer->capacity()) {
+        throw std::length_error("Log record exceeds WAL buffer capacity.");
+    }
+
+    for (;;) {
+        std::unique_lock<std::mutex> append_lock(m_append_mutex);
+        if (m_failed.load(std::memory_order_acquire)) {
+            throw std::runtime_error("WAL manager is in a failed state.");
+        }
+        if (m_buffer->capacity() - m_buffer->size() < record_size) {
+            append_lock.unlock();
+            flush();
+            continue;
+        }
+
+        const auto assigned_value = m_next_lsn.load(std::memory_order_relaxed);
+        if (assigned_value == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("WAL LSN space is exhausted.");
+        }
+        const LSN assigned_lsn(assigned_value);
+        if (!m_buffer->append_raw(
+                assigned_lsn, txn_id, LSN::invalid(), LSN::invalid(),
+                LogRecordType::InsertAutoCommit, payload)) {
+            throw std::logic_error("WAL buffer capacity changed during append.");
+        }
+
+        if (m_buffer_last_lsn == 0) {
+            m_buffer_first_lsn = assigned_value;
+            m_first_buffered_at = std::chrono::steady_clock::now();
+        }
+        m_buffer_last_lsn = assigned_value;
+        m_next_lsn.store(assigned_value + 1, std::memory_order_release);
+        if (txn_id != 0) {
+            m_max_transaction_id = std::max(m_max_transaction_id, txn_id);
+        }
+        return assigned_lsn;
+    }
 }
 
 LSN WALManager::append_checkpoint_end(
@@ -436,6 +484,36 @@ void WALManager::flush() {
     execute_flush(false, 0);
 }
 
+bool WALManager::rotate_to_fresh_segment() {
+    flush();
+    std::unique_lock<std::mutex> flush_lock(m_flush_mutex);
+    m_flush_cv.wait(flush_lock, [&]() {
+        return !m_flush_in_progress || m_failed.load(std::memory_order_acquire);
+    });
+    std::lock_guard<std::mutex> append_lock(m_append_mutex);
+    if (m_failed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!m_current_segment || m_current_segment->get_size() <= WALSegment::HEADER_SIZE) {
+        return true;
+    }
+    if (m_current_segment_id == std::numeric_limits<std::uint64_t>::max()) {
+        return false;
+    }
+    m_current_segment->close();
+    ++m_current_segment_id;
+    m_current_segment = std::make_unique<WALSegment>(
+        m_wal_directory, m_current_segment_id);
+    const LSN next_lsn(m_next_lsn.load(std::memory_order_acquire));
+    if (!m_current_segment->open_append(next_lsn)) {
+        m_failed.store(true, std::memory_order_release);
+        return false;
+    }
+    m_segment_lsn_ranges.try_emplace(m_current_segment_id, 0, 0);
+    m_wal_size_bytes.fetch_add(WALSegment::HEADER_SIZE, std::memory_order_relaxed);
+    return true;
+}
+
 void WALManager::truncate_before(LSN first_required_lsn) {
     flush();
     const auto cutoff = first_required_lsn.value();
@@ -485,6 +563,33 @@ void WALManager::flush_up_to(LSN target_lsn) {
 
     while (m_flushed_lsn.load(std::memory_order_acquire) < target_value) {
         execute_flush(true, target_value);
+    }
+}
+
+void WALManager::commit_flush(LSN target_lsn) {
+    const auto target_value = target_lsn.value();
+    if (target_value == 0) return;
+
+    if (m_mode == DurabilityMode::Full) {
+        flush_up_to(target_lsn);
+        return;
+    }
+    if (m_mode == DurabilityMode::Off) {
+        return;
+    }
+    // DurabilityMode::Normal: adaptive micro-batch flush without sleeping per row.
+    bool should_flush = false;
+    {
+        std::lock_guard<std::mutex> append_lock(m_append_mutex);
+        if (m_buffer_last_lsn != 0) {
+            const std::size_t buffered = m_buffer->size();
+            const auto elapsed = std::chrono::steady_clock::now() - m_first_buffered_at;
+            should_flush = (buffered >= NORMAL_FLUSH_BYTES) ||
+                           (elapsed >= NORMAL_FLUSH_INTERVAL);
+        }
+    }
+    if (should_flush) {
+        execute_flush(false, 0);
     }
 }
 

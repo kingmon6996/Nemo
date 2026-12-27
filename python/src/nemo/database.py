@@ -139,17 +139,49 @@ class Database:
         conn = db.connect_async()    # asyncio connection
     """
 
-    def __init__(self, name: str, buffer_pool_mb: Optional[int] = None):
+    def __init__(
+        self,
+        name: str,
+        buffer_pool_mb: Optional[int] = None,
+        max_workers: int = 4,
+        min_workers: int = 1,
+        max_connections: int = 16,
+        min_connections: int = 1,
+        durability: str = "full",
+    ):
         """
         Open or create a Nemo database.
 
         Args:
-            name:           Plain database name (no extension, no path).
-                            Creates .nemo/<name>/ in the current working directory.
-            buffer_pool_mb: Optional RAM limit for the buffer pool in megabytes.
-                            Defaults to 1/4 of available system RAM (auto-detected).
+            name:            Plain database name (no extension, no path).
+                             Creates .nemo/<name>/ in the current working directory.
+            buffer_pool_mb:  Optional RAM limit for the buffer pool in megabytes.
+                             Defaults to 1/4 of available system RAM (auto-detected).
+            max_workers:     Maximum demand-driven worker threads (default 4).
+                             Starts at min_workers (default 1) and scales up only
+                             under load — never sized by CPU count.
+            min_workers:     Minimum live worker threads kept warm (default 1).
+            max_connections: Maximum concurrent connections in the pool (default 16).
+            min_connections: Minimum idle connections retained in the pool (default 1).
+            durability:      WAL durability mode: "full" (strict per-commit fsync,
+                             default), "normal" (group commit), or "off".
         """
         clean_name = _validate_db_name(name)
+
+        dur_norm = str(durability).strip().lower()
+        if dur_norm not in ("full", "normal", "off"):
+            raise ValueError(
+                f"Invalid durability mode '{durability}'. Expected 'full', 'normal', or 'off'."
+            )
+        if min_workers < 1:
+            raise ValueError("min_workers must be >= 1.")
+        if max_workers < min_workers:
+            raise ValueError("max_workers must be >= min_workers.")
+        if min_connections < 1:
+            raise ValueError("min_connections must be >= 1.")
+        if max_connections < min_connections:
+            raise ValueError("max_connections must be >= min_connections.")
+
         paths = _resolve_db_path(clean_name)
 
         self.name = clean_name
@@ -158,6 +190,11 @@ class Database:
         self.path = paths["root"]   # expose root folder as the database "path"
         self.is_memory = False
         self._buffer_pool_mb = buffer_pool_mb
+        self._min_workers = int(min_workers)
+        self._max_workers = int(max_workers)
+        self._min_connections = int(min_connections)
+        self._max_connections = int(max_connections)
+        self._durability = dur_norm
 
         if db_logger.isEnabledFor(logging.INFO):
             db_logger.info(
@@ -166,7 +203,7 @@ class Database:
             )
 
         try:
-            # Build a native DatabaseConfig so buffer_pool_mb flows into C++
+            # Build a native DatabaseConfig so settings flow into C++
             native_config = _native.DatabaseConfig()
             if buffer_pool_mb is not None and buffer_pool_mb > 0:
                 # Pass as bytes; C++ side reads buffer_pool_size in bytes
@@ -174,6 +211,16 @@ class Database:
             else:
                 # 0 → C++ auto-detects 1/4 of available RAM
                 native_config.buffer_pool_size = 0
+            if hasattr(native_config, "min_workers"):
+                native_config.min_workers = self._min_workers
+            if hasattr(native_config, "max_workers"):
+                native_config.max_workers = self._max_workers
+            if hasattr(native_config, "min_connections"):
+                native_config.min_connections = self._min_connections
+            if hasattr(native_config, "connection_pool_size"):
+                native_config.connection_pool_size = self._max_connections
+            if hasattr(native_config, "durability"):
+                native_config.durability = self._durability
 
             self._native = _native.open(self._data_path, native_config)
             # Expose native Database so tests can call db._db.statistics()
@@ -205,11 +252,19 @@ class Database:
     def sync_connector(self) -> SyncConnector:
         return self.connect_sync()
 
-    def create_pool_sync(self, max_connections: int = 16) -> SyncConnectionPool:
-        return SyncConnectionPool(self, max_connections)
+    def create_pool_sync(
+        self, max_connections: int = 16, min_connections: int = 1
+    ) -> SyncConnectionPool:
+        return SyncConnectionPool(
+            self, max_connections=max_connections, min_connections=min_connections
+        )
 
-    def sync_connector_pool(self, max_connections: int = 16) -> SyncConnectorPool:
-        return self.create_pool_sync(max_connections)
+    def sync_connector_pool(
+        self, max_connections: int = 16, min_connections: int = 1
+    ) -> SyncConnectorPool:
+        return self.create_pool_sync(
+            max_connections=max_connections, min_connections=min_connections
+        )
 
     # --- Asynchronous Connector / API ---
     def connect_async(self) -> AsyncConnection:
@@ -219,11 +274,19 @@ class Database:
     def async_connector(self) -> AsyncConnector:
         return self.connect_async()
 
-    def create_pool_async(self, max_connections: int = 16) -> AsyncConnectionPool:
-        return AsyncConnectionPool(self, max_connections)
+    def create_pool_async(
+        self, max_connections: int = 16, min_connections: int = 1
+    ) -> AsyncConnectionPool:
+        return AsyncConnectionPool(
+            self, max_connections=max_connections, min_connections=min_connections
+        )
 
-    def async_connector_pool(self, max_connections: int = 16) -> AsyncConnectorPool:
-        return self.create_pool_async(max_connections)
+    def async_connector_pool(
+        self, max_connections: int = 16, min_connections: int = 1
+    ) -> AsyncConnectorPool:
+        return self.create_pool_async(
+            max_connections=max_connections, min_connections=min_connections
+        )
 
     @staticmethod
     def engine_version() -> str:
@@ -302,17 +365,31 @@ class Database:
         self.close()
 
 
-def connect(name: str, buffer_pool_mb: Optional[int] = None) -> Database:
+def connect(
+    name: str,
+    buffer_pool_mb: Optional[int] = None,
+    max_workers: int = 4,
+    min_workers: int = 1,
+    max_connections: int = 16,
+    min_connections: int = 1,
+    durability: str = "full",
+) -> Database:
     """
     Open or create a Nemo database by name.
 
     Creates `.nemo/<name>/` in the current working directory if it does not exist.
 
     Args:
-        name:           Plain database name (letters, digits, underscores).
-                        No extension, no path. Example: 'mydb', 'analytics', 'users'.
-        buffer_pool_mb: Optional RAM limit for the buffer pool in megabytes.
-                        Defaults to 1/4 of available system RAM.
+        name:            Plain database name (letters, digits, underscores).
+                         No extension, no path. Example: 'mydb', 'analytics', 'users'.
+        buffer_pool_mb:  Optional RAM limit for the buffer pool in megabytes.
+                         Defaults to 1/4 of available system RAM.
+        max_workers:     Maximum demand-driven worker threads (default 4).
+                         Starts at min_workers (1) and scales up only as load grows.
+        min_workers:     Minimum live worker threads (default 1).
+        max_connections: Maximum concurrent pooled connections (default 16).
+        min_connections: Minimum idle connections retained in the pool (default 1).
+        durability:      WAL durability mode: "full" (default), "normal", or "off".
 
     Returns:
         A Database instance ready for use.
@@ -322,6 +399,14 @@ def connect(name: str, buffer_pool_mb: Optional[int] = None) -> Database:
 
     Examples:
         db = nemo.connect("mydb")
-        db = nemo.connect("mydb", buffer_pool_mb=512)
+        db = nemo.connect("mydb", buffer_pool_mb=512, max_workers=4, durability="normal")
     """
-    return Database(name=name, buffer_pool_mb=buffer_pool_mb)
+    return Database(
+        name=name,
+        buffer_pool_mb=buffer_pool_mb,
+        max_workers=max_workers,
+        min_workers=min_workers,
+        max_connections=max_connections,
+        min_connections=min_connections,
+        durability=durability,
+    )

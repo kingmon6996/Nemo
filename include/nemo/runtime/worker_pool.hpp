@@ -6,15 +6,27 @@
 #include <deque>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
 
 namespace nemo::runtime {
 
 class WorkerPool {
 public:
+    static constexpr std::chrono::milliseconds DEFAULT_IDLE_TIMEOUT{15000};
+
+    // Demand-driven elastic pool: starts at min_workers (default 1) and scales
+    // up to max_workers strictly on queue pressure, never by CPU count.
+    WorkerPool(std::size_t min_workers,
+               std::size_t max_workers,
+               std::size_t max_queue_size,
+               RuntimeMetrics& metrics,
+               std::chrono::milliseconds idle_timeout = DEFAULT_IDLE_TIMEOUT);
+
+    // Fixed-limit compatibility constructor: starts at 1 and scales up to num_workers.
     WorkerPool(std::size_t num_workers, std::size_t max_queue_size, RuntimeMetrics& metrics);
     ~WorkerPool();
 
-    // Start all workers
+    // Start min_workers threads (1 by default)
     void start();
     
     // Shutdown the pool gracefully
@@ -26,19 +38,33 @@ public:
     // Try to submit without blocking. Returns false if queue is full.
     bool try_submit(QueryTask task);
     
+    // Current live worker count (scales between min_workers and max_workers)
     std::size_t size() const;
+    std::size_t min_workers() const noexcept { return m_min_workers; }
+    std::size_t max_workers() const noexcept { return m_max_workers; }
     std::size_t active_workers() const;
     std::size_t queued_tasks() const;
+
+    void set_idle_timeout(std::chrono::milliseconds timeout);
     
     // For workers to pull tasks
-    bool wait_for_task(QueryTask& out_task);
+    bool wait_for_task(QueryTask& out_task, std::uint32_t worker_id);
 
 private:
-    std::size_t m_num_workers;
+    void spawn_worker_locked(std::vector<std::unique_ptr<Worker>>& to_reap);
+    void collect_retired_locked(std::vector<std::unique_ptr<Worker>>& out_to_join);
+
+    std::size_t m_min_workers;
+    std::size_t m_max_workers;
     std::size_t m_max_queue_size;
     RuntimeMetrics& m_metrics;
+    std::chrono::milliseconds m_idle_timeout;
     
     std::vector<std::unique_ptr<Worker>> m_workers;
+    std::vector<std::uint32_t> m_retired_ids;
+    std::uint32_t m_next_worker_id{0};
+    std::size_t m_live_workers{0};
+    bool m_started{false};
     
     mutable std::mutex m_mutex;
     std::condition_variable m_cv_tasks;

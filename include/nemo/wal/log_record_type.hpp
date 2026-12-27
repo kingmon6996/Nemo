@@ -22,6 +22,7 @@ enum class LogRecordType : std::uint8_t {
     InsertBatch = 14,
     DDL = 15,
     TablePageImage = 16,
+    InsertAutoCommit = 17,
     
     // Checkpointing
     CheckpointBegin = 20,

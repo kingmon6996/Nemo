@@ -289,12 +289,16 @@ class SyncConnection:
         self._native.close()
 
 class SyncConnectionPool:
-    def __init__(self, db, max_connections: int = 16):
+    def __init__(self, db, max_connections: int = 16, min_connections: int = 1):
         self._db = db
         self._native = db._native.create_pool(max_connections)
-        self._max_connections = max_connections
+        self._min_connections = max(1, int(min_connections))
+        self._max_connections = max(self._min_connections, int(max_connections))
         if pool_logger.isEnabledFor(logging.INFO):
-            pool_logger.info(f"Connection pool created", extra={"max_connections": max_connections})
+            pool_logger.info(
+                f"Connection pool created",
+                extra={"min_connections": self._min_connections, "max_connections": self._max_connections},
+            )
 
     def acquire(self) -> SyncConnection:
         try:

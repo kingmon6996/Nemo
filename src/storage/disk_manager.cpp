@@ -670,6 +670,42 @@ Result<void> DiskManager::persist_free_page_bitmap() {
     return {};
 }
 
+Result<std::uint64_t> DiskManager::truncate_unused_tail_pages() {
+    std::scoped_lock lock(m_write_mutex, m_alloc_mutex);
+    if (!m_is_open) return Result<std::uint64_t>(Status::InvalidState);
+
+    std::uint64_t reclaimed = 0;
+    std::vector<PageID> kept_free;
+    const auto free_snap = m_free_page_manager.snapshot();
+    std::unordered_set<std::uint64_t> free_set;
+    free_set.reserve(free_snap.size());
+    for (const auto id : free_snap) free_set.insert(id.value());
+
+    std::uint64_t next_id = m_db_header.next_page_id.value();
+    while (next_id > 1 && free_set.contains(next_id - 1)) {
+        free_set.erase(next_id - 1);
+        --next_id;
+        ++reclaimed;
+    }
+
+    if (reclaimed > 0) {
+        kept_free.reserve(free_set.size());
+        for (const auto v : free_set) kept_free.push_back(PageID(v));
+        auto restore_res = m_free_page_manager.restore(std::move(kept_free));
+        if (!restore_res) return Result<std::uint64_t>(restore_res.error());
+        m_db_header.next_page_id = PageID(next_id);
+    }
+
+    const std::uint64_t target_bytes = next_id * m_config.page_size();
+    const auto cur_bytes = m_file_manager.file_size();
+    if (cur_bytes && cur_bytes.value() > target_bytes) {
+        auto tr = m_file_manager.truncate(target_bytes);
+        if (!tr) return Result<std::uint64_t>(tr.error());
+        m_extended_pages = next_id;
+    }
+    return reclaimed;
+}
+
 std::uint64_t DiskManager::file_size() const {
     auto size_res = m_file_manager.file_size();
     if (size_res) {

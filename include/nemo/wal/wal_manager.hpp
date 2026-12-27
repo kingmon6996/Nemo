@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <memory>
 #include <string>
+#include <span>
 #include <vector>
 #include <chrono>
 #include <functional>
@@ -33,7 +34,9 @@ public:
     static constexpr std::size_t BUFFER_CAPACITY = 4 * 1024 * 1024;
     static constexpr std::chrono::milliseconds GROUP_COMMIT_WINDOW{5};
     static constexpr std::size_t GROUP_COMMIT_SIZE = 4 * 1024 * 1024;
-    static constexpr std::uint64_t MAX_SEGMENT_SIZE = 256ULL * 1024 * 1024;
+    static constexpr std::size_t NORMAL_FLUSH_BYTES = 256 * 1024;
+    static constexpr std::chrono::milliseconds NORMAL_FLUSH_INTERVAL{10};
+    static constexpr std::uint64_t MAX_SEGMENT_SIZE = 32ULL * 1024 * 1024;
 
     explicit WALManager(const std::string& wal_directory,
                         DurabilityMode mode = DurabilityMode::Normal,
@@ -64,14 +67,24 @@ public:
     // Appends a record to the WAL buffer.
     // Returns the assigned LSN for this record.
     LSN append(LogRecord& record);
+    // Zero-allocation append for self-contained InsertAutoCommit records.
+    LSN append_autocommit(transaction::TransactionID txn_id,
+                          std::span<const std::uint8_t> payload);
     LSN append_checkpoint_end(std::vector<CheckpointDirtyPage> dirty_pages);
 
     // Ensures all log records up to and including the given LSN are safely flushed to durable storage.
     void flush_up_to(LSN target_lsn);
 
+    // Durability-aware commit flush:
+    //   Full   -> strict flush_up_to(target_lsn) (fsync + leader-follower group commit)
+    //   Normal -> adaptive micro-batch flush (no 5 ms per-row sleep; flushes on size/interval)
+    //   Off    -> buffered until buffer fill / explicit flush / checkpoint / close
+    void commit_flush(LSN target_lsn);
+
     // Flushes all currently buffered records.
     void flush();
     void truncate_before(LSN first_required_lsn);
+    bool rotate_to_fresh_segment();
     std::uint64_t wal_size_bytes() const noexcept {
         return m_wal_size_bytes.load(std::memory_order_acquire);
     }

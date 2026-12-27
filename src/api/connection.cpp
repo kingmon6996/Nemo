@@ -393,10 +393,10 @@ void stage_wal_delete_indices(ConnectionImpl* impl, const TableData& tbl,
         {wal::LogRecordType::Delete, std::move(payload)});
 }
 
-const ConnectionImpl::CompiledInsertPlan* get_or_compile_insert_plan(
+std::shared_ptr<const ConnectionImpl::CompiledInsertPlan> get_or_compile_insert_plan(
     ConnectionImpl* impl, std::string_view sql, std::size_t arity) {
     if (!impl || !impl->shared_state) return nullptr;
-    if (const auto* cached = impl->find_compiled_insert_plan(sql)) {
+    if (auto cached = impl->find_compiled_insert_plan(sql)) {
         if (cached->param_col_indices.size() == arity ||
             (!cached->has_col_list && arity > 0)) {
             return cached;
@@ -438,6 +438,7 @@ const ConnectionImpl::CompiledInsertPlan* get_or_compile_insert_plan(
     plan.table = tbl;
     plan.table_lower = tbl->lower_name.empty() ? query_engine::to_lower(tbl->name) : tbl->lower_name;
     plan.table_schema_version = tbl->schema_version.load(std::memory_order_acquire);
+    plan.expected_arity = arity;
 
     size_t lparen = s.find('(', into_pos);
     plan.has_col_list = (lparen != std::string_view::npos && lparen < val_pos);
@@ -449,6 +450,7 @@ const ConnectionImpl::CompiledInsertPlan* get_or_compile_insert_plan(
             const std::size_t col_idx = tbl->get_col_idx(query_engine::trim(raw_col));
             plan.param_col_indices.push_back(col_idx);
         }
+        if (plan.param_col_indices.size() != arity) return nullptr;
     }
 
     if (tbl->autoincrement_col_idx != static_cast<std::size_t>(-1) &&
@@ -543,6 +545,196 @@ nemo::Result<Result> Connection::execute(std::string_view sql) {
     return execute(sql, std::span<const types::Value>{});
 }
 
+std::shared_ptr<const ConnectionImpl::CompiledInsertPlan> compile_insert_plan_for_stmt(
+    Connection* connection, std::string_view sql, std::size_t arity) {
+    if (!connection || arity == 0) return nullptr;
+    return get_or_compile_insert_plan(connection->get_impl(), sql, arity);
+}
+
+nemo::Result<Result> execute_compiled_insert_plan(
+    Connection* connection,
+    const ConnectionImpl::CompiledInsertPlan& plan,
+    std::span<const types::Value> parameters) {
+    auto* impl = connection->get_impl();
+    if (!impl || !impl->shared_state || !plan.table) {
+        return create_result(0, false);
+    }
+
+    const bool autocommit_enabled = !impl->lease ||
+        impl->lease->get()->session().autocommit;
+    const bool has_wal = (impl->shared_state->wal_manager != nullptr);
+    const bool inline_autocommit =
+        autocommit_enabled && !impl->in_transaction && has_wal &&
+        !impl->shared_state->metadata_dirty.load(std::memory_order_acquire);
+
+    const bool need_staged_implicit =
+        autocommit_enabled && !impl->in_transaction && has_wal && !inline_autocommit;
+    std::optional<Transaction> implicit_txn;
+    if (need_staged_implicit) {
+        auto begin_res = connection->begin();
+        if (!begin_res) return begin_res.error();
+        implicit_txn = std::move(begin_res.value());
+    }
+
+    const auto& tbl = plan.table;
+    tbl->ensure_layout();
+    auto& row = impl->scratch_row;
+    row.clear();
+    if (plan.has_col_list) {
+        row.assign(tbl->columns.size(), types::Value());
+        for (std::size_t ci = 0; ci < plan.param_col_indices.size() && ci < parameters.size(); ++ci) {
+            const std::size_t cidx = plan.param_col_indices[ci];
+            if (cidx != static_cast<std::size_t>(-1) && cidx < row.size()) {
+                row[cidx] = parameters[ci];
+            }
+        }
+    } else {
+        row.assign(parameters.begin(), parameters.end());
+        if (plan.auto_prepend_id) {
+            row.insert(row.begin(), types::Value());
+        }
+        if (row.size() < tbl->columns.size()) {
+            row.resize(tbl->columns.size());
+        }
+    }
+
+    if (plan.auto_seq && tbl->autoincrement_col_idx < row.size()) {
+        if (row[tbl->autoincrement_col_idx].is_null()) {
+            row[tbl->autoincrement_col_idx] = types::Value(plan.auto_seq->nextval());
+        } else {
+            const std::int64_t explicit_id =
+                query_engine::value_as_int64(row[tbl->autoincrement_col_idx]);
+            if (explicit_id > 0) plan.auto_seq->advance_at_least(explicit_id);
+        }
+    }
+
+    const auto& col_types = tbl->cached_col_types;
+    const auto& layout = *tbl->cached_layout;
+    for (std::size_t ci = 0; ci < col_types.size(); ++ci) {
+        const auto target_t = col_types[ci];
+        if (row[ci].is_null()) {
+            row[ci] = types::Value(target_t);
+        } else if (row[ci].type() != target_t) {
+            auto cast = types::TypeCast::cast(row[ci], target_t);
+            if (!cast) {
+                if (implicit_txn) (void)implicit_txn->rollback();
+                return nemo::Status::InvalidArgument;
+            }
+            row[ci] = std::move(*cast);
+        }
+    }
+
+    auto& encoded_buf = impl->scratch_encoded_row;
+    encoded_buf.clear();
+    try {
+        storage::RecordSerializer::serialize_fields_into(row, layout, encoded_buf);
+    } catch (const std::exception& error) {
+        NEMO_LOG_ERROR("Storage", error.what());
+        if (implicit_txn) (void)implicit_txn->rollback();
+        return nemo::Status::InvalidArgument;
+    }
+
+    if (inline_autocommit) {
+        // Fast inline single-row autocommit path:
+        // zero PendingWalMutation, zero Transaction wrapper, zero second tbl->mutex lock,
+        // zero per-row heap allocation for the WAL payload.
+        auto& wal_payload = impl->scratch_wal_payload;
+        wal_payload.clear();
+        const std::string_view tname = tbl->lower_name.empty()
+            ? std::string_view(tbl->name)
+            : std::string_view(tbl->lower_name);
+        wal_payload.reserve(8 + tname.size() + encoded_buf.size());
+        write_wal_str(wal_payload, tname);
+        write_wal_bytes(wal_payload, encoded_buf);
+
+        const transaction::TransactionID txn_id = impl->shared_state->alloc_txn_id();
+        std::uint64_t committed_lsn = 0;
+        {
+            std::unique_lock<std::shared_mutex> write_lock(tbl->mutex);
+            auto rid_res = state_storage::insert_serialized_page_row_span(
+                *impl->shared_state, *tbl,
+                std::span<const std::byte>(encoded_buf.data(), encoded_buf.size()));
+            if (!rid_res) return rid_res.error();
+
+            auto lsn_res = impl->shared_state->wal_append_autocommit(
+                txn_id,
+                std::span<const std::uint8_t>(wal_payload.data(), wal_payload.size()));
+            if (!lsn_res) return lsn_res.error();
+            committed_lsn = lsn_res.value();
+
+            if (!tbl->paged_only && tbl->total_rows < TableData::ROW_CACHE_CAP) {
+                const auto row_index = tbl->push_row(std::move(row), true);
+                tbl->storage_record_ids[row_index] = rid_res.value();
+                if (!impl->shared_state->indexes.empty()) {
+                    impl->shared_state->index_on_insert(
+                        plan.table_lower, row_index, tbl->sample_rows[row_index]);
+                }
+                tbl->transition_to_paged_only_if_needed();
+            } else {
+                tbl->transition_to_paged_only_if_needed();
+                tbl->paged_only = true;
+                const std::size_t row_index = tbl->total_rows;
+                if (!impl->shared_state->indexes.empty()) {
+                    impl->shared_state->index_on_insert(
+                        plan.table_lower, row_index, row);
+                }
+                tbl->total_rows += 1;
+            }
+            tbl->page_cache_current = true;
+        }
+
+        // Flush outside tbl->mutex so concurrent Full-mode writers can group-commit.
+        auto flush_res = impl->shared_state->wal_commit_flush(committed_lsn);
+        if (!flush_res) return flush_res.error();
+        return create_simple_affected_result(1);
+    }
+
+    {
+        std::unique_lock<std::shared_mutex> write_lock(tbl->mutex);
+        auto rid_res = state_storage::insert_serialized_page_row_span(
+            *impl->shared_state, *tbl,
+            std::span<const std::byte>(encoded_buf.data(), encoded_buf.size()));
+        if (!rid_res) {
+            if (implicit_txn) (void)implicit_txn->rollback();
+            return rid_res.error();
+        }
+        if (impl->explicit_transaction) {
+            impl->txn_cached_append_table = tbl.get();
+            impl->txn_cached_append_page_id = tbl->storage_tail_page;
+        }
+        if (impl->in_transaction) {
+            impl->track_pending_table(tbl, tbl->total_rows);
+        }
+        stage_wal_insert(impl, *tbl, encoded_buf);
+        if (!tbl->paged_only && tbl->total_rows < TableData::ROW_CACHE_CAP) {
+            const auto row_index = tbl->push_row(
+                std::move(row), !impl->in_transaction);
+            tbl->storage_record_ids[row_index] = rid_res.value();
+            if (!impl->shared_state->indexes.empty()) {
+                impl->shared_state->index_on_insert(
+                    plan.table_lower, row_index, tbl->sample_rows[row_index]);
+            }
+            tbl->transition_to_paged_only_if_needed();
+        } else {
+            tbl->transition_to_paged_only_if_needed();
+            tbl->paged_only = true;
+            const std::size_t row_index = tbl->total_rows;
+            if (!impl->shared_state->indexes.empty()) {
+                impl->shared_state->index_on_insert(
+                    plan.table_lower, row_index, row);
+            }
+            tbl->total_rows += 1;
+        }
+        tbl->page_cache_current = true;
+    }
+
+    if (implicit_txn) {
+        auto commit_res = implicit_txn->commit();
+        if (!commit_res) return commit_res.error();
+    }
+    return create_simple_affected_result(1);
+}
+
 nemo::Result<Result> Connection::execute(std::string_view sql, std::span<const types::Value> parameters) {
     if (!m_impl || !m_impl->shared_state) {
         return create_result(0, false);
@@ -558,118 +750,8 @@ nemo::Result<Result> Connection::execute(std::string_view sql, std::span<const t
 
     // Fast compiled parameterized INSERT path: skips to_lower(sql) and SQL scanning
     if (lead_c == 'i' && !parameters.empty()) {
-        if (const auto* plan = get_or_compile_insert_plan(m_impl.get(), sql, parameters.size())) {
-            const bool need_implicit = autocommit_enabled && !m_impl->in_transaction &&
-                m_impl->shared_state->wal_manager != nullptr;
-            std::optional<Transaction> implicit_txn;
-            if (need_implicit) {
-                auto begin_res = begin_transaction_state(false);
-                if (!begin_res) return begin_res.error();
-                implicit_txn = Transaction(this);
-            }
-
-            const auto& tbl = plan->table;
-            tbl->ensure_layout();
-            auto& row = m_impl->scratch_row;
-            row.clear();
-            if (plan->has_col_list) {
-                row.assign(tbl->columns.size(), types::Value());
-                for (std::size_t ci = 0; ci < plan->param_col_indices.size() && ci < parameters.size(); ++ci) {
-                    const std::size_t cidx = plan->param_col_indices[ci];
-                    if (cidx != static_cast<std::size_t>(-1) && cidx < row.size()) {
-                        row[cidx] = parameters[ci];
-                    }
-                }
-            } else {
-                row.assign(parameters.begin(), parameters.end());
-                if (plan->auto_prepend_id) {
-                    row.insert(row.begin(), types::Value());
-                }
-                if (row.size() < tbl->columns.size()) {
-                    row.resize(tbl->columns.size());
-                }
-            }
-
-            if (plan->auto_seq && tbl->autoincrement_col_idx < row.size()) {
-                if (row[tbl->autoincrement_col_idx].is_null()) {
-                    row[tbl->autoincrement_col_idx] = types::Value(plan->auto_seq->nextval());
-                } else {
-                    const std::int64_t explicit_id =
-                        query_engine::value_as_int64(row[tbl->autoincrement_col_idx]);
-                    if (explicit_id > 0) plan->auto_seq->advance_at_least(explicit_id);
-                }
-            }
-
-            const auto& col_types = tbl->cached_col_types;
-            const auto& layout = *tbl->cached_layout;
-            for (std::size_t ci = 0; ci < col_types.size(); ++ci) {
-                const auto target_t = col_types[ci];
-                if (row[ci].is_null()) {
-                    row[ci] = types::Value(target_t);
-                } else if (row[ci].type() != target_t) {
-                    auto cast = types::TypeCast::cast(row[ci], target_t);
-                    if (!cast) {
-                        if (implicit_txn) (void)implicit_txn->rollback();
-                        return nemo::Status::InvalidArgument;
-                    }
-                    row[ci] = std::move(*cast);
-                }
-            }
-
-            auto& encoded_buf = m_impl->scratch_encoded_row;
-            encoded_buf.clear();
-            try {
-                storage::RecordSerializer::serialize_fields_into(row, layout, encoded_buf);
-            } catch (const std::exception& error) {
-                NEMO_LOG_ERROR("Storage", error.what());
-                if (implicit_txn) (void)implicit_txn->rollback();
-                return nemo::Status::InvalidArgument;
-            }
-
-            {
-                std::unique_lock<std::shared_mutex> write_lock(tbl->mutex);
-                auto rid_res = state_storage::insert_serialized_page_row_span(
-                    *m_impl->shared_state, *tbl,
-                    std::span<const std::byte>(encoded_buf.data(), encoded_buf.size()));
-                if (!rid_res) {
-                    if (implicit_txn) (void)implicit_txn->rollback();
-                    return rid_res.error();
-                }
-                if (m_impl->explicit_transaction) {
-                    m_impl->txn_cached_append_table = tbl.get();
-                    m_impl->txn_cached_append_page_id = tbl->storage_tail_page;
-                }
-                if (m_impl->in_transaction) {
-                    m_impl->track_pending_table(tbl, tbl->total_rows);
-                }
-                stage_wal_insert(m_impl.get(), *tbl, encoded_buf);
-                if (!tbl->paged_only && tbl->total_rows < TableData::ROW_CACHE_CAP) {
-                    const auto row_index = tbl->push_row(
-                        std::move(row), !m_impl->in_transaction);
-                    tbl->storage_record_ids[row_index] = rid_res.value();
-                    if (!m_impl->shared_state->indexes.empty()) {
-                        m_impl->shared_state->index_on_insert(
-                            plan->table_lower, row_index, tbl->sample_rows[row_index]);
-                    }
-                    tbl->transition_to_paged_only_if_needed();
-                } else {
-                    tbl->transition_to_paged_only_if_needed();
-                    tbl->paged_only = true;
-                    const std::size_t row_index = tbl->total_rows;
-                    if (!m_impl->shared_state->indexes.empty()) {
-                        m_impl->shared_state->index_on_insert(
-                            plan->table_lower, row_index, row);
-                    }
-                    tbl->total_rows += 1;
-                }
-                tbl->page_cache_current = true;
-            }
-
-            if (implicit_txn) {
-                auto commit_res = implicit_txn->commit();
-                if (!commit_res) return commit_res.error();
-            }
-            return create_simple_affected_result(1);
+        if (auto plan = get_or_compile_insert_plan(m_impl.get(), sql, parameters.size())) {
+            return execute_compiled_insert_plan(this, *plan, parameters);
         }
     }
 
@@ -874,7 +956,7 @@ nemo::Result<std::size_t> Connection::execute_batch(
         return std::size_t{0};
     }
 
-    const auto* plan = get_or_compile_insert_plan(m_impl.get(), sql, arity);
+    const auto plan = get_or_compile_insert_plan(m_impl.get(), sql, arity);
     if (!plan) {
         // Fallback: execute row-by-row when statement is not a plain INSERT ... VALUES
         const bool autocommit_enabled = !m_impl->lease ||
@@ -1856,6 +1938,20 @@ nemo::Result<Result> Connection::execute_impl(std::string_view sql, std::span<co
             bool is_target = (m_impl->savepoints.back().name == sp_name);
             m_impl->savepoints.pop_back();
             if (is_target) break;
+        }
+        return create_result(0, false);
+    }
+
+    // 0. VACUUM — flush dirty state, checkpoint WAL, and reclaim unused tail pages
+    if (first_c == 'v' && query_engine::to_lower(sql).starts_with("vacuum")) {
+        if (m_impl->shared_state) {
+            auto f_res = flush();
+            if (!f_res) return f_res.error();
+            if (m_impl->shared_state->disk_manager) {
+                auto t_res = m_impl->shared_state->disk_manager->truncate_unused_tail_pages();
+                if (!t_res) return t_res.error();
+                (void)m_impl->shared_state->disk_manager->flush();
+            }
         }
         return create_result(0, false);
     }
@@ -3388,11 +3484,13 @@ nemo::Result<Result> Connection::execute_impl(std::string_view sql, std::span<co
                 auto mut_res = state_storage::mutate_paged_raw(
                     *m_impl->shared_state, *tbl,
                     [&](PageID, std::uint32_t, std::size_t ri, std::span<std::byte> bytes, bool& dirty_out) -> int {
-                        if (bytes.size() < sizeof(storage::RecordHeader)) return 0;
-                        const auto* hdr = reinterpret_cast<const storage::RecordHeader*>(bytes.data());
-                        const bool has_nulls = (hdr->flags & storage::RecordHeader::FLAG_HAS_NULLS) != 0;
+                        if (bytes.size() < storage::RecordHeader::COMPACT_HEADER_SIZE) return 0;
+                        const std::uint16_t rflags = storage::RecordHeader::read_flags_le(bytes.data());
+                        const std::size_t hdr_size = storage::RecordHeader::header_size_for_flags(rflags);
+                        if (bytes.size() < hdr_size) return 0;
+                        const bool has_nulls = (rflags & storage::RecordHeader::FLAG_HAS_NULLS) != 0;
                         const std::size_t null_bytes = has_nulls ? ((layout.column_count() + 7) / 8) : 0;
-                        const std::size_t fixed_off = sizeof(storage::RecordHeader) + null_bytes;
+                        const std::size_t fixed_off = hdr_size + null_bytes;
                         if (fixed_off + layout.fixed_part_size() > bytes.size()) return 0;
 
                         if (has_where) {
@@ -3421,7 +3519,7 @@ nemo::Result<Result> Connection::execute_impl(std::string_view sql, std::span<co
                             if (!match) return 0;
                         }
 
-                        std::byte* bitmap = has_nulls ? (bytes.data() + sizeof(storage::RecordHeader)) : nullptr;
+                        std::byte* bitmap = has_nulls ? (bytes.data() + hdr_size) : nullptr;
                         for (const auto& a : assignments) {
                             const auto& col = layout.column(a.target_idx);
                             double new_num = 0.0;
@@ -3639,32 +3737,48 @@ nemo::Result<void> Connection::commit() {
 
         if (m_impl->shared_state && m_impl->shared_state->wal_manager &&
             m_impl->in_transaction) {
-            if (m_impl->txn_begin_deferred) {
-                wal::LogRecord begin_rec(
-                    m_impl->transaction_id, wal::LogRecordType::TxnBegin,
-                    wal::LSN::invalid());
-                auto bp = m_impl->shared_state->wal_append(begin_rec);
-                if (!bp) return bp.error();
-                m_impl->transaction_last_lsn = bp.value();
+            if (!m_impl->explicit_transaction && m_impl->txn_begin_deferred &&
+                m_impl->pending_wal_mutations.size() == 1 &&
+                m_impl->pending_wal_mutations[0].type == wal::LogRecordType::Insert) {
+                // Single-record autocommit WAL framing: saves TxnBegin + TxnCommit headers (82 B/row)
+                wal::LogRecord rec(
+                    m_impl->transaction_id, wal::LogRecordType::InsertAutoCommit,
+                    wal::LSN::invalid(),
+                    std::move(m_impl->pending_wal_mutations[0].payload));
+                auto append_result = m_impl->shared_state->wal_append(rec);
+                if (!append_result) return append_result.error();
+                auto flush_result = m_impl->shared_state->wal_commit_flush(append_result.value());
+                if (!flush_result) return flush_result.error();
+                m_impl->transaction_last_lsn = append_result.value();
                 m_impl->txn_begin_deferred = false;
+            } else {
+                if (m_impl->txn_begin_deferred) {
+                    wal::LogRecord begin_rec(
+                        m_impl->transaction_id, wal::LogRecordType::TxnBegin,
+                        wal::LSN::invalid());
+                    auto bp = m_impl->shared_state->wal_append(begin_rec);
+                    if (!bp) return bp.error();
+                    m_impl->transaction_last_lsn = bp.value();
+                    m_impl->txn_begin_deferred = false;
+                }
+                for (auto& mut : m_impl->pending_wal_mutations) {
+                    wal::LogRecord mut_rec(
+                        m_impl->transaction_id, mut.type,
+                        wal::LSN(m_impl->transaction_last_lsn),
+                        std::move(mut.payload));
+                    auto ap = m_impl->shared_state->wal_append(mut_rec);
+                    if (!ap) return ap.error();
+                    m_impl->transaction_last_lsn = ap.value();
+                }
+                wal::LogRecord rec(
+                    m_impl->transaction_id, wal::LogRecordType::TxnCommit,
+                    wal::LSN(m_impl->transaction_last_lsn));
+                auto append_result = m_impl->shared_state->wal_append(rec);
+                if (!append_result) return append_result.error();
+                auto flush_result = m_impl->shared_state->wal_commit_flush(append_result.value());
+                if (!flush_result) return flush_result.error();
+                m_impl->transaction_last_lsn = append_result.value();
             }
-            for (auto& mut : m_impl->pending_wal_mutations) {
-                wal::LogRecord mut_rec(
-                    m_impl->transaction_id, mut.type,
-                    wal::LSN(m_impl->transaction_last_lsn),
-                    std::move(mut.payload));
-                auto ap = m_impl->shared_state->wal_append(mut_rec);
-                if (!ap) return ap.error();
-                m_impl->transaction_last_lsn = ap.value();
-            }
-            wal::LogRecord rec(
-                m_impl->transaction_id, wal::LogRecordType::TxnCommit,
-                wal::LSN(m_impl->transaction_last_lsn));
-            auto append_result = m_impl->shared_state->wal_append(rec);
-            if (!append_result) return append_result.error();
-            auto flush_result = m_impl->shared_state->wal_flush(append_result.value());
-            if (!flush_result) return flush_result.error();
-            m_impl->transaction_last_lsn = append_result.value();
         }
 
         m_impl->pending_row_starts.clear();

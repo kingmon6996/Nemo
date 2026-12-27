@@ -302,13 +302,17 @@ class _AsyncPoolAcquireContextManager:
             await self._conn.close()
 
 class AsyncConnectionPool:
-    def __init__(self, db, max_connections: int = 16):
+    def __init__(self, db, max_connections: int = 16, min_connections: int = 1):
         self._db = db
         self._loop = asyncio.get_running_loop()
         self._native = db._native.create_pool(max_connections)
-        self._max_connections = max_connections
+        self._min_connections = max(1, int(min_connections))
+        self._max_connections = max(self._min_connections, int(max_connections))
         if pool_logger.isEnabledFor(logging.INFO):
-            pool_logger.info(f"Async Connection pool created", extra={"max_connections": max_connections})
+            pool_logger.info(
+                f"Async Connection pool created",
+                extra={"min_connections": self._min_connections, "max_connections": self._max_connections},
+            )
 
     def acquire(self):
         return _AsyncPoolAcquireContextManager(self)

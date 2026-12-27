@@ -29,37 +29,48 @@ std::uint16_t read_le16(const std::byte* ptr) {
     return val;
 }
 
+inline std::uint32_t read_varint(const std::byte* data, std::size_t size, std::size_t& pos) {
+    std::uint32_t result = 0;
+    unsigned shift = 0;
+    while (pos < size && shift < 35) {
+        const std::uint8_t b = std::to_integer<std::uint8_t>(data[pos++]);
+        result |= static_cast<std::uint32_t>(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0) return result;
+        shift += 7;
+    }
+    throw std::runtime_error("Corrupted varint in compact record");
+}
+
 } // namespace
 
 RecordView::RecordView(std::span<const std::byte> bytes, const TupleLayout& layout) 
     : m_bytes(bytes), m_layout(layout) 
 {
-    if (bytes.size() < sizeof(RecordHeader)) {
+    if (bytes.size() < RecordHeader::COMPACT_HEADER_SIZE) {
         throw std::runtime_error("RecordView span too small for header");
     }
 
-    const RecordHeader* header = reinterpret_cast<const RecordHeader*>(bytes.data());
-    
-    // Convert endianness if necessary for flags
-    std::uint16_t flags = read_le16(reinterpret_cast<const std::byte*>(&header->flags));
+    const std::uint16_t flags = read_le16(bytes.data() + 4);
+    m_header_size = RecordHeader::header_size_for_flags(flags);
+    if (bytes.size() < m_header_size) {
+        throw std::runtime_error("RecordView span too small for header");
+    }
     
     m_has_nulls = (flags & RecordHeader::FLAG_HAS_NULLS) != 0;
     m_varlen_offsets_include_nulls =
         (flags & RecordHeader::FLAG_VARLEN_OFFSETS_INCLUDE_NULLS) != 0;
-    bool has_varlen = (flags & RecordHeader::FLAG_HAS_VARLEN) != 0;
+    m_varlen_varint = (flags & RecordHeader::FLAG_VARLEN_VARINT) != 0;
+    const bool has_varlen = (flags & RecordHeader::FLAG_HAS_VARLEN) != 0;
 
-    std::size_t offset = sizeof(RecordHeader);
-    
-    // Null bitmap size
     std::size_t null_bitmap_bytes = 0;
     if (m_has_nulls) {
         null_bitmap_bytes = (layout.column_count() + 7) / 8;
     }
     
-    m_fixed_data_offset = offset + null_bitmap_bytes;
+    m_fixed_data_offset = m_header_size + null_bitmap_bytes;
     m_var_offset_array = m_fixed_data_offset + layout.fixed_part_size();
     
-    if (has_varlen) {
+    if (has_varlen && !m_varlen_varint) {
         std::size_t offset_count = layout.variable_count();
         if (!m_varlen_offsets_include_nulls) {
             offset_count = 0;
@@ -76,7 +87,7 @@ RecordView::RecordView(std::span<const std::byte> bytes, const TupleLayout& layo
 bool RecordView::is_null(std::size_t index) const {
     if (!m_has_nulls) return false;
     
-    std::size_t bitmap_offset = sizeof(RecordHeader);
+    std::size_t bitmap_offset = m_header_size;
     std::size_t byte_idx = index / 8;
     std::size_t bit_idx = index % 8;
     
@@ -94,6 +105,20 @@ types::Value RecordView::field(std::size_t index) const {
         // Fixed length
         const std::uint8_t* ptr = reinterpret_cast<const std::uint8_t*>(m_bytes.data() + m_fixed_data_offset + col.offset);
         std::vector<std::uint8_t> buf(ptr, ptr + col.fixed_length);
+        return types::TypeSerializer::deserialize(buf, col.type);
+    } else if (m_varlen_varint) {
+        std::size_t pos = m_var_data_offset;
+        std::uint32_t len = 0;
+        for (std::size_t i = 0; i <= index; ++i) {
+            if (m_layout.column(i).fixed_length != 0 || is_null(i)) continue;
+            len = read_varint(m_bytes.data(), m_bytes.size(), pos);
+            if (pos + len > m_bytes.size()) {
+                throw std::runtime_error("Corrupted compact varlen field");
+            }
+            if (i < index) pos += len;
+        }
+        const std::uint8_t* ptr = reinterpret_cast<const std::uint8_t*>(m_bytes.data() + pos);
+        std::vector<std::uint8_t> buf(ptr, ptr + len);
         return types::TypeSerializer::deserialize(buf, col.type);
     } else {
         // Variable length. Find the index in var array.
@@ -138,6 +163,24 @@ types::ValueView RecordView::field_view(std::size_t index) const {
         // Fixed length
         std::span<const std::byte> span(m_bytes.data() + m_fixed_data_offset + col.offset, col.fixed_length);
         return types::ValueView(span, col.type);
+    } else if (m_varlen_varint) {
+        std::size_t pos = m_var_data_offset;
+        std::uint32_t len = 0;
+        for (std::size_t i = 0; i <= index; ++i) {
+            if (m_layout.column(i).fixed_length != 0 || is_null(i)) continue;
+            len = read_varint(m_bytes.data(), m_bytes.size(), pos);
+            if (pos + len > m_bytes.size()) {
+                throw std::runtime_error("Corrupted compact varlen field");
+            }
+            if (i < index) pos += len;
+        }
+        if (col.type == types::TypeID::Text || col.type == types::TypeID::VarChar || col.type == types::TypeID::Char) {
+            std::string_view sv(reinterpret_cast<const char*>(m_bytes.data() + pos), len);
+            return types::ValueView(sv, col.type);
+        } else {
+            std::span<const std::byte> span(m_bytes.data() + pos, len);
+            return types::ValueView(span, col.type);
+        }
     } else {
         // Variable length. Find the index in var array.
         std::uint32_t var_idx = 0;

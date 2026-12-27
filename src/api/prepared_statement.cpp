@@ -8,6 +8,33 @@ public:
     Connection* connection{nullptr};
     std::string sql;
     std::vector<types::Value> params;
+    std::shared_ptr<const ConnectionImpl::CompiledInsertPlan> insert_plan;
+    bool insert_plan_unavailable{false};
+
+    nemo::Result<api::Result> run(std::span<const types::Value> parameters) {
+        if (!connection) return create_result(0, false);
+
+        if (!parameters.empty() && !insert_plan_unavailable) {
+            if (insert_plan &&
+                insert_plan->valid &&
+                insert_plan->table &&
+                insert_plan->table->schema_version.load(std::memory_order_acquire) ==
+                    insert_plan->table_schema_version &&
+                (insert_plan->param_col_indices.size() == parameters.size() ||
+                 (!insert_plan->has_col_list && parameters.size() == insert_plan->expected_arity))) {
+                return execute_compiled_insert_plan(connection, *insert_plan, parameters);
+            }
+
+            // Lazily bind or refresh the cached CompiledInsertPlan on first use / schema change.
+            insert_plan = compile_insert_plan_for_stmt(connection, sql, parameters.size());
+            if (insert_plan) {
+                return execute_compiled_insert_plan(connection, *insert_plan, parameters);
+            }
+            insert_plan_unavailable = true;
+        }
+
+        return connection->execute(sql, parameters);
+    }
 };
 
 PreparedStatement::PreparedStatement(std::unique_ptr<PreparedStatementImpl> impl) 
@@ -35,14 +62,14 @@ nemo::Result<api::Result> PreparedStatement::execute() {
     if (!m_impl || !m_impl->connection) {
         return create_result(0, false);
     }
-    return m_impl->connection->execute(m_impl->sql, m_impl->params);
+    return m_impl->run(m_impl->params);
 }
 
 nemo::Result<api::Result> PreparedStatement::execute_with(std::span<const types::Value> parameters) {
     if (!m_impl || !m_impl->connection) {
         return create_result(0, false);
     }
-    return m_impl->connection->execute(m_impl->sql, parameters);
+    return m_impl->run(parameters);
 }
 
 PreparedStatement create_prepared_statement(std::string sql, Connection* connection) {

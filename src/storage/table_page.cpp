@@ -117,10 +117,8 @@ Result<RecordID> TablePage::insert(std::span<const std::byte> record_bytes) {
     std::byte* page_data = reinterpret_cast<std::byte*>(hdr) - sizeof(PageHeader);
     std::memcpy(page_data + record_offset, record_bytes.data(), record_bytes.size());
     
-    // Update slot
-    slots[target_slot_id].offset = record_offset;
-    slots[target_slot_id].length = static_cast<std::uint32_t>(record_bytes.size());
-    slots[target_slot_id].set_live();
+    // Update compact 4-byte slot
+    slots[target_slot_id].set(record_offset, static_cast<std::uint32_t>(record_bytes.size()), Slot::FLAG_LIVE);
     
     hdr->live_record_count++;
     m_handle.mark_dirty();
@@ -144,9 +142,11 @@ Result<std::span<const std::byte>> TablePage::get(const RecordID& id) const {
     const std::byte* page_data = reinterpret_cast<const std::byte*>(hdr) - sizeof(PageHeader);
     
     // Bounds check
-    if (slot.offset + slot.length > page_size()) return nemo::Status::InternalError; // Corrupted
+    const std::uint32_t s_off = slot.offset();
+    const std::uint32_t s_len = slot.length();
+    if (s_off + s_len > page_size()) return nemo::Status::InternalError; // Corrupted
     
-    return std::span<const std::byte>(page_data + slot.offset, slot.length);
+    return std::span<const std::byte>(page_data + s_off, s_len);
 }
 
 Result<void> TablePage::erase(const RecordID& id) {
@@ -178,8 +178,10 @@ Result<std::span<std::byte>> TablePage::get_mutable(const RecordID& id) {
     auto& slot = slots[id.slot_id()];
     if (!slot.is_live()) return nemo::Status::NotFound;
     std::byte* page_data = reinterpret_cast<std::byte*>(hdr) - sizeof(PageHeader);
-    if (slot.offset + slot.length > page_size()) return nemo::Status::InternalError;
-    return std::span<std::byte>(page_data + slot.offset, slot.length);
+    const std::uint32_t s_off = slot.offset();
+    const std::uint32_t s_len = slot.length();
+    if (s_off + s_len > page_size()) return nemo::Status::InternalError;
+    return std::span<std::byte>(page_data + s_off, s_len);
 }
 
 bool TablePage::get_slot_if_live(std::uint32_t slot_id, std::span<const std::byte>& out_span) const {
@@ -190,8 +192,10 @@ bool TablePage::get_slot_if_live(std::uint32_t slot_id, std::span<const std::byt
     const auto& slot = slots[slot_id];
     if (!slot.is_live()) return false;
     const std::byte* page_data = reinterpret_cast<const std::byte*>(hdr) - sizeof(PageHeader);
-    if (slot.offset + slot.length > page_size()) return false;
-    out_span = std::span<const std::byte>(page_data + slot.offset, slot.length);
+    const std::uint32_t s_off = slot.offset();
+    const std::uint32_t s_len = slot.length();
+    if (s_off + s_len > page_size()) return false;
+    out_span = std::span<const std::byte>(page_data + s_off, s_len);
     return true;
 }
 
@@ -203,8 +207,10 @@ bool TablePage::get_slot_mutable_if_live(std::uint32_t slot_id, std::span<std::b
     auto& slot = slots[slot_id];
     if (!slot.is_live()) return false;
     std::byte* page_data = reinterpret_cast<std::byte*>(hdr) - sizeof(PageHeader);
-    if (slot.offset + slot.length > page_size()) return false;
-    out_span = std::span<std::byte>(page_data + slot.offset, slot.length);
+    const std::uint32_t s_off = slot.offset();
+    const std::uint32_t s_len = slot.length();
+    if (s_off + s_len > page_size()) return false;
+    out_span = std::span<std::byte>(page_data + s_off, s_len);
     return true;
 }
 
@@ -238,11 +244,13 @@ Result<void> TablePage::update(const RecordID& id, std::span<const std::byte> re
     auto& slot = slots[id.slot_id()];
     if (!slot.is_live()) return nemo::Status::NotFound;
     
-    if (record_bytes.size() <= slot.length) {
+    const std::uint32_t s_off = slot.offset();
+    const std::uint32_t s_len = slot.length();
+    if (record_bytes.size() <= s_len) {
         // Fits in-place
         std::byte* page_data = reinterpret_cast<std::byte*>(hdr) - sizeof(PageHeader);
-        std::memcpy(page_data + slot.offset, record_bytes.data(), record_bytes.size());
-        slot.length = static_cast<std::uint32_t>(record_bytes.size());
+        std::memcpy(page_data + s_off, record_bytes.data(), record_bytes.size());
+        slot.set_length(static_cast<std::uint32_t>(record_bytes.size()));
         m_handle.mark_dirty();
         return {};
     }
@@ -259,8 +267,8 @@ Result<void> TablePage::update(const RecordID& id, std::span<const std::byte> re
     std::byte* page_data = reinterpret_cast<std::byte*>(hdr) - sizeof(PageHeader);
     std::memcpy(page_data + new_offset, record_bytes.data(), record_bytes.size());
     
-    slot.offset = new_offset;
-    slot.length = static_cast<std::uint32_t>(record_bytes.size());
+    slot.set_offset(new_offset);
+    slot.set_length(static_cast<std::uint32_t>(record_bytes.size()));
     m_handle.mark_dirty();
     
     return {};
@@ -283,7 +291,7 @@ Result<void> TablePage::compact() {
     
     for (std::uint32_t i = 0; i < hdr->slot_count; ++i) {
         if (slots[i].is_live()) {
-            live_slots.push_back({i, slots[i].offset});
+            live_slots.push_back({i, slots[i].offset()});
         }
     }
     
@@ -299,12 +307,14 @@ Result<void> TablePage::compact() {
     
     for (const auto& sr : live_slots) {
         auto& slot = slots[sr.id];
-        write_cursor -= slot.length;
+        const std::uint32_t s_off = slot.offset();
+        const std::uint32_t s_len = slot.length();
+        write_cursor -= s_len;
         
-        if (slot.offset != write_cursor) {
-            temp_buf.assign(page_data + slot.offset, page_data + slot.offset + slot.length);
-            std::memcpy(page_data + write_cursor, temp_buf.data(), slot.length);
-            slot.offset = write_cursor;
+        if (s_off != write_cursor) {
+            temp_buf.assign(page_data + s_off, page_data + s_off + s_len);
+            std::memcpy(page_data + write_cursor, temp_buf.data(), s_len);
+            slot.set_offset(write_cursor);
         }
     }
     

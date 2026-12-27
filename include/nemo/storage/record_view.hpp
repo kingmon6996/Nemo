@@ -36,11 +36,13 @@ public:
 private:
     std::span<const std::byte> m_bytes;
     const TupleLayout& m_layout;
-    std::size_t m_fixed_data_offset;
-    std::size_t m_var_offset_array;
-    std::size_t m_var_data_offset;
-    bool m_has_nulls;
-    bool m_varlen_offsets_include_nulls;
+    std::size_t m_header_size{0};
+    std::size_t m_fixed_data_offset{0};
+    std::size_t m_var_offset_array{0};
+    std::size_t m_var_data_offset{0};
+    bool m_has_nulls{false};
+    bool m_varlen_offsets_include_nulls{false};
+    bool m_varlen_varint{false};
 };
 
 } // namespace nemo::storage

@@ -5,6 +5,7 @@
 #include <vector>
 #include <cstdint>
 #include <mutex>
+#include <span>
 
 namespace nemo::wal {
 
@@ -26,6 +27,24 @@ public:
         }
         
         record.serialize(m_buffer);
+        return true;
+    }
+
+    // Zero-allocation append for raw payload spans (e.g. InsertAutoCommit fast path).
+    bool append_raw(LSN lsn,
+                    transaction::TransactionID txn_id,
+                    LSN prev_lsn,
+                    LSN undo_next_lsn,
+                    LogRecordType type,
+                    std::span<const std::uint8_t> payload) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+
+        const std::size_t size = LogRecord::HEADER_SIZE + payload.size();
+        if (m_buffer.size() + size > m_capacity) {
+            return false;
+        }
+
+        LogRecord::serialize_raw(m_buffer, lsn, txn_id, prev_lsn, undo_next_lsn, type, payload);
         return true;
     }
 

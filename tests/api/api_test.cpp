@@ -600,33 +600,36 @@ TEST(DatabaseStorageTest, TransactionCommitIsLoggedAndDurable) {
     auto transaction = connection.begin();
     ASSERT_TRUE(transaction);
     ASSERT_TRUE(transaction.value().commit());
-    ASSERT_TRUE(database.close());
 
-    nemo::wal::LogReader reader(path.string() + ".wal");
-    ASSERT_TRUE(reader.initialize());
-    ASSERT_TRUE(reader.seek_to_first());
-    const auto begin_record = reader.read_next();
-    ASSERT_TRUE(begin_record.has_value());
-    std::optional<nemo::wal::LogRecord> previous_transaction_record = begin_record;
-    std::optional<nemo::wal::LogRecord> commit_record;
-    while (auto record = reader.read_next()) {
-        if (record->get_txn_id() != begin_record->get_txn_id()) continue;
-        if (record->get_type() == nemo::wal::LogRecordType::TxnCommit) {
-            commit_record = std::move(record);
-            break;
+    // Inspect WAL before close() checkpoints & rotates/truncates the completed segment.
+    {
+        nemo::wal::LogReader reader(path.string() + ".wal");
+        ASSERT_TRUE(reader.initialize());
+        ASSERT_TRUE(reader.seek_to_first());
+        const auto begin_record = reader.read_next();
+        ASSERT_TRUE(begin_record.has_value());
+        std::optional<nemo::wal::LogRecord> previous_transaction_record = begin_record;
+        std::optional<nemo::wal::LogRecord> commit_record;
+        while (auto record = reader.read_next()) {
+            if (record->get_txn_id() != begin_record->get_txn_id()) continue;
+            if (record->get_type() == nemo::wal::LogRecordType::TxnCommit) {
+                commit_record = std::move(record);
+                break;
+            }
+            previous_transaction_record = std::move(record);
         }
-        previous_transaction_record = std::move(record);
+        ASSERT_TRUE(commit_record.has_value());
+        EXPECT_EQ(begin_record->get_type(), nemo::wal::LogRecordType::TxnBegin);
+        EXPECT_EQ(commit_record->get_type(), nemo::wal::LogRecordType::TxnCommit);
+        EXPECT_EQ(begin_record->get_txn_id(), commit_record->get_txn_id());
+        ASSERT_TRUE(previous_transaction_record.has_value());
+        EXPECT_EQ(previous_transaction_record->get_type(),
+                  nemo::wal::LogRecordType::PageWrite);
+        EXPECT_GT(previous_transaction_record->get_payload_size(), 12);
+        EXPECT_EQ(commit_record->get_prev_lsn().value(),
+                  previous_transaction_record->get_lsn().value());
     }
-    ASSERT_TRUE(commit_record.has_value());
-    EXPECT_EQ(begin_record->get_type(), nemo::wal::LogRecordType::TxnBegin);
-    EXPECT_EQ(commit_record->get_type(), nemo::wal::LogRecordType::TxnCommit);
-    EXPECT_EQ(begin_record->get_txn_id(), commit_record->get_txn_id());
-    ASSERT_TRUE(previous_transaction_record.has_value());
-    EXPECT_EQ(previous_transaction_record->get_type(),
-              nemo::wal::LogRecordType::PageWrite);
-    EXPECT_GT(previous_transaction_record->get_payload_size(), 12);
-    EXPECT_EQ(commit_record->get_prev_lsn().value(),
-              previous_transaction_record->get_lsn().value());
+    ASSERT_TRUE(database.close());
 }
 
 TEST(DatabaseStorageTest, ReplaysCommittedPagesAndUndoesLoserWrites) {
@@ -691,20 +694,23 @@ TEST(DatabaseStorageTest, ReplaysCommittedPagesAndUndoesLoserWrites) {
     ASSERT_NE(row, nullptr);
     EXPECT_EQ(row->get(0).to_string(), "1");
     EXPECT_EQ(row->get(1).to_string(), "preserved");
-    ASSERT_TRUE(recovered_database.close());
 
-    nemo::wal::LogReader reader(path.string() + ".wal");
-    ASSERT_TRUE(reader.initialize());
-    ASSERT_TRUE(reader.seek_to_first());
-    bool found_clr = false;
-    bool found_end = false;
-    while (auto record = reader.read_next()) {
-        if (record->get_txn_id() != txn_id) continue;
-        found_clr |= record->get_type() == nemo::wal::LogRecordType::CLR;
-        found_end |= record->get_type() == nemo::wal::LogRecordType::TxnEnd;
+    // Inspect recovery CLR/TxnEnd records before close() rotates & truncates the segment.
+    {
+        nemo::wal::LogReader reader(path.string() + ".wal");
+        ASSERT_TRUE(reader.initialize());
+        ASSERT_TRUE(reader.seek_to_first());
+        bool found_clr = false;
+        bool found_end = false;
+        while (auto record = reader.read_next()) {
+            if (record->get_txn_id() != txn_id) continue;
+            found_clr |= record->get_type() == nemo::wal::LogRecordType::CLR;
+            found_end |= record->get_type() == nemo::wal::LogRecordType::TxnEnd;
+        }
+        EXPECT_TRUE(found_clr);
+        EXPECT_TRUE(found_end);
     }
-    EXPECT_TRUE(found_clr);
-    EXPECT_TRUE(found_end);
+    ASSERT_TRUE(recovered_database.close());
 }
 
 TEST(DatabaseStorageTest, RefusesToOpenWhenWalSegmentIsCorrupt) {
@@ -720,8 +726,14 @@ TEST(DatabaseStorageTest, RefusesToOpenWhenWalSegmentIsCorrupt) {
         (std::istreambuf_iterator<char>(data_before_file)),
         std::istreambuf_iterator<char>());
 
-    const auto wal_segment = std::filesystem::path(path.string() + ".wal") /
-        "0000000000000001.wal";
+    std::filesystem::path wal_segment;
+    for (const auto& entry : std::filesystem::directory_iterator(path.string() + ".wal")) {
+        if (entry.path().extension() == ".wal") {
+            wal_segment = entry.path();
+            break;
+        }
+    }
+    ASSERT_FALSE(wal_segment.empty());
     std::fstream segment(wal_segment, std::ios::in | std::ios::out | std::ios::binary);
     ASSERT_TRUE(segment.is_open());
     const char corrupt_byte = 'X';

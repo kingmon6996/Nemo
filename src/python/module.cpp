@@ -377,8 +377,14 @@ PYBIND11_MODULE(_nemo, m) {
     py::class_<nemo::DatabaseConfig>(m, "DatabaseConfig")
         .def(py::init<>())
         .def_readwrite("buffer_pool_size", &nemo::DatabaseConfig::buffer_pool_size)
-        .def_readwrite("worker_count", &nemo::DatabaseConfig::worker_count)
-        .def_readwrite("connection_pool_size", &nemo::DatabaseConfig::connection_pool_size);
+        .def_readwrite("min_workers", &nemo::DatabaseConfig::min_workers)
+        .def_readwrite("max_workers", &nemo::DatabaseConfig::max_workers)
+        .def_property("worker_count",
+            [](const nemo::DatabaseConfig& c) { return c.max_workers; },
+            [](nemo::DatabaseConfig& c, std::size_t v) { c.max_workers = v; })
+        .def_readwrite("min_connections", &nemo::DatabaseConfig::min_connections)
+        .def_readwrite("connection_pool_size", &nemo::DatabaseConfig::connection_pool_size)
+        .def_readwrite("durability", &nemo::DatabaseConfig::durability);
         
     py::class_<ConnectionConfig>(m, "ConnectionConfig")
         .def(py::init<>())
@@ -1126,7 +1132,10 @@ PYBIND11_MODULE(_nemo, m) {
             py::dict d;
             d["active_connections"] = s.active_connections;
             d["worker_count"]       = s.worker_count;
+            d["min_workers"]        = s.min_workers;
+            d["max_workers"]        = s.max_workers;
             d["busy_workers"]       = s.busy_workers;
+            d["queued_tasks"]       = s.queued_tasks;
             d["buffer_hits"]        = s.buffer_hits;
             d["buffer_misses"]      = s.buffer_misses;
             d["buffer_pool_frames"] = s.buffer_pool_frames;

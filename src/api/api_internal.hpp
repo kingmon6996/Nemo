@@ -464,6 +464,10 @@ inline bool parse_clock_time(std::string_view text, std::int64_t& microseconds) 
 
 inline std::optional<types::Value> decode_legacy_value(
     std::string_view encoded, types::TypeID type) {
+    if (type == types::TypeID::Enum) {
+        // Legacy snapshots do not store enum type IDs/ordinals; reject lossy migration.
+        return std::nullopt;
+    }
     if (type == types::TypeID::Numeric) {
         bool negative = false;
         if (!encoded.empty() && (encoded.front() == '-' || encoded.front() == '+')) {
@@ -686,6 +690,9 @@ public:
     // Phase 5: intra-process open connection count (advisory, not a lock)
     std::atomic<int> connection_count{0};
 
+    // Configured worker budget for demand-driven parallel execution (default 1; never CPU count)
+    std::atomic<std::size_t> max_workers{1};
+
     // Incremental persistence / WAL tracking
     std::atomic<bool> metadata_dirty{false};
     std::atomic<std::uint64_t> last_persisted_lsn{0};
@@ -705,11 +712,36 @@ public:
         }
     }
 
+    nemo::Result<std::uint64_t> wal_append_autocommit(
+        transaction::TransactionID txn_id,
+        std::span<const std::uint8_t> payload) {
+        if (!wal_manager) return nemo::Status::InvalidState;
+        try {
+            wal::LSN lsn = wal_manager->append_autocommit(txn_id, payload);
+            return lsn.value();
+        } catch (const std::exception& error) {
+            NEMO_LOG_ERROR("WAL", error.what());
+            return nemo::Status::IOError;
+        }
+    }
+
     nemo::Result<void> wal_flush(std::uint64_t lsn_val) {
         if (!wal_manager) return nemo::Status::InvalidState;
         if (lsn_val == 0) return nemo::Status::InvalidArgument;
         try {
             wal_manager->flush_up_to(wal::LSN(lsn_val));
+            return {};
+        } catch (const std::exception& error) {
+            NEMO_LOG_ERROR("WAL", error.what());
+            return nemo::Status::IOError;
+        }
+    }
+
+    nemo::Result<void> wal_commit_flush(std::uint64_t lsn_val) {
+        if (!wal_manager) return nemo::Status::InvalidState;
+        if (lsn_val == 0) return nemo::Status::InvalidArgument;
+        try {
+            wal_manager->commit_flush(wal::LSN(lsn_val));
             return {};
         } catch (const std::exception& error) {
             NEMO_LOG_ERROR("WAL", error.what());
@@ -1014,21 +1046,42 @@ public:
         std::uint64_t table_schema_version{0};
         std::shared_ptr<Sequence> auto_seq{nullptr};
         std::vector<std::size_t> param_col_indices;
+        std::size_t expected_arity{0};
         bool has_col_list{false};
         bool auto_prepend_id{false};
         bool valid{false};
     };
 
-    static constexpr std::size_t MAX_COMPILED_PLANS = 64;
-    std::list<CompiledInsertPlan> compiled_insert_lru;
-    std::unordered_map<std::string, std::list<CompiledInsertPlan>::iterator> compiled_insert_index;
+    struct TransparentStringHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+        std::size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
 
-    const CompiledInsertPlan* find_compiled_insert_plan(std::string_view sql) {
-        auto it = compiled_insert_index.find(std::string(sql));
+    struct TransparentStringEq {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept {
+            return a == b;
+        }
+    };
+
+    static constexpr std::size_t MAX_COMPILED_PLANS = 64;
+    std::list<std::shared_ptr<CompiledInsertPlan>> compiled_insert_lru;
+    std::unordered_map<std::string,
+                       std::list<std::shared_ptr<CompiledInsertPlan>>::iterator,
+                       TransparentStringHash,
+                       TransparentStringEq> compiled_insert_index;
+
+    std::shared_ptr<const CompiledInsertPlan> find_compiled_insert_plan(std::string_view sql) {
+        auto it = compiled_insert_index.find(sql);
         if (it == compiled_insert_index.end()) return nullptr;
         const auto& plan = *(it->second);
-        if (!plan.valid || !plan.table ||
-            plan.table->schema_version.load(std::memory_order_acquire) != plan.table_schema_version) {
+        if (!plan || !plan->valid || !plan->table ||
+            plan->table->schema_version.load(std::memory_order_acquire) != plan->table_schema_version) {
             compiled_insert_lru.erase(it->second);
             compiled_insert_index.erase(it);
             return nullptr;
@@ -1036,10 +1089,10 @@ public:
         if (it->second != compiled_insert_lru.begin()) {
             compiled_insert_lru.splice(compiled_insert_lru.begin(), compiled_insert_lru, it->second);
         }
-        return &(*it->second);
+        return *it->second;
     }
 
-    const CompiledInsertPlan* store_compiled_insert_plan(CompiledInsertPlan plan) {
+    std::shared_ptr<const CompiledInsertPlan> store_compiled_insert_plan(CompiledInsertPlan plan) {
         auto existing = compiled_insert_index.find(plan.sql);
         if (existing != compiled_insert_index.end()) {
             compiled_insert_lru.erase(existing->second);
@@ -1047,13 +1100,14 @@ public:
         }
         while (compiled_insert_lru.size() >= MAX_COMPILED_PLANS) {
             auto& back = compiled_insert_lru.back();
-            compiled_insert_index.erase(back.sql);
+            compiled_insert_index.erase(back->sql);
             compiled_insert_lru.pop_back();
         }
-        compiled_insert_lru.push_front(std::move(plan));
+        auto ptr = std::make_shared<CompiledInsertPlan>(std::move(plan));
+        compiled_insert_lru.push_front(ptr);
         auto it = compiled_insert_lru.begin();
-        compiled_insert_index.emplace(it->sql, it);
-        return &(*it);
+        compiled_insert_index.emplace(ptr->sql, it);
+        return ptr;
     }
 
     void invalidate_compiled_plans() {
@@ -1078,6 +1132,7 @@ public:
     // Reusable scratch buffers for single-row INSERTs (avoids per-row heap allocs)
     std::vector<types::Value> scratch_row;
     std::vector<std::byte> scratch_encoded_row;
+    std::vector<std::uint8_t> scratch_wal_payload;
     // Cached last append page per explicit transaction
     TableData* txn_cached_append_table{nullptr};
     PageID txn_cached_append_page_id{};
@@ -1246,6 +1301,14 @@ nemo::Result<Connection> create_connection(
 );
 
 PreparedStatement create_prepared_statement(std::string sql, Connection* connection = nullptr);
+
+std::shared_ptr<const ConnectionImpl::CompiledInsertPlan> compile_insert_plan_for_stmt(
+    Connection* connection, std::string_view sql, std::size_t arity);
+
+nemo::Result<Result> execute_compiled_insert_plan(
+    Connection* connection,
+    const ConnectionImpl::CompiledInsertPlan& plan,
+    std::span<const types::Value> parameters);
 
 } // namespace nemo::api
 

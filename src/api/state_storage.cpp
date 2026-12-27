@@ -1743,14 +1743,17 @@ nemo::Result<void> replay_committed_wal(
     }
 
     std::unordered_set<transaction::TransactionID> committed_txns;
+    bool has_auto_commit_records = false;
     while (auto rec_opt = reader.read_next()) {
         const auto& rec = *rec_opt;
         if (rec.get_lsn().value() <= after_lsn) continue;
         if (rec.get_type() == wal::LogRecordType::TxnCommit) {
             committed_txns.insert(rec.get_txn_id());
+        } else if (rec.get_type() == wal::LogRecordType::InsertAutoCommit) {
+            has_auto_commit_records = true;
         }
     }
-    if (committed_txns.empty()) return {};
+    if (committed_txns.empty() && !has_auto_commit_records) return {};
 
     if (!reader.seek_to_first()) return {};
     auto read_u32_p = [](const std::uint8_t* p, std::size_t& off, std::size_t sz, std::uint32_t& out) -> bool {
@@ -1784,15 +1787,16 @@ nemo::Result<void> replay_committed_wal(
     while (auto rec_opt = reader.read_next()) {
         const auto& rec = *rec_opt;
         if (rec.get_lsn().value() <= after_lsn) continue;
-        if (!committed_txns.contains(rec.get_txn_id())) continue;
-
         const auto type = rec.get_type();
+        if (type != wal::LogRecordType::InsertAutoCommit &&
+            !committed_txns.contains(rec.get_txn_id())) continue;
+
         const auto& payload = rec.get_payload();
         const std::uint8_t* p = payload.data();
         const std::size_t sz = payload.size();
         std::size_t off = 0;
 
-        if (type == wal::LogRecordType::Insert) {
+        if (type == wal::LogRecordType::Insert || type == wal::LogRecordType::InsertAutoCommit) {
             std::string tbl_name;
             std::vector<std::byte> row_bytes;
             if (!read_str_p(p, off, sz, tbl_name) || !read_bytes_p(p, off, sz, row_bytes)) continue;

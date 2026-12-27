@@ -10,13 +10,14 @@ FileManager::~FileManager() {
 }
 
 FileManager::FileManager(FileManager&& other) noexcept 
-    : m_file(std::move(other.m_file)), m_is_open(other.m_is_open) {
+    : m_path(std::move(other.m_path)), m_file(std::move(other.m_file)), m_is_open(other.m_is_open) {
     other.m_is_open = false;
 }
 
 FileManager& FileManager::operator=(FileManager&& other) noexcept {
     if (this != &other) {
         (void)close();
+        m_path = std::move(other.m_path);
         m_file = std::move(other.m_file);
         m_is_open = other.m_is_open;
         other.m_is_open = false;
@@ -52,7 +53,8 @@ Result<void> FileManager::open_file(const std::filesystem::path& path) {
     }
     
     // Clear any potential error flags from previous operations
-    m_file.clear(); 
+    m_file.clear();
+    m_path = path;
     m_is_open = true;
     return Result<void>::success();
 }
@@ -129,6 +131,23 @@ Result<void> FileManager::flush() {
     // Note: To be fully durable across crashes, we would need to call fsync() on POSIX
     // or FlushFileBuffers() on Windows on the underlying native file descriptor.
     // For Module 2, std::fstream::flush() pushes user-space buffers to the OS.
+    return Result<void>::success();
+}
+
+Result<void> FileManager::truncate(std::uint64_t new_size) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_is_open || m_path.empty()) return Result<void>(Status::InvalidState);
+    m_file.flush();
+    m_file.close();
+    std::error_code ec;
+    std::filesystem::resize_file(m_path, new_size, ec);
+    m_file.open(m_path, std::ios::in | std::ios::out | std::ios::binary);
+    if (!m_file.is_open()) {
+        m_is_open = false;
+        return Result<void>(Status::IOError);
+    }
+    m_file.clear();
+    if (ec) return Result<void>(Status::IOError);
     return Result<void>::success();
 }
 

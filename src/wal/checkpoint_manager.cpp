@@ -35,7 +35,7 @@ constexpr std::array<std::uint8_t, 8> MASTER_MAGIC{
 constexpr std::uint32_t MASTER_VERSION = 1;
 constexpr std::size_t MASTER_RECORD_SIZE = 32;
 constexpr std::uint64_t WAL_GROWTH_CHECKPOINT_BYTES =
-    64ULL * 1024ULL * 1024ULL;
+    32ULL * 1024ULL * 1024ULL;
 constexpr auto CHECKPOINT_INTERVAL = std::chrono::minutes(5);
 
 void append_u32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
@@ -146,6 +146,14 @@ bool CheckpointManager::perform_checkpoint() {
             auto disk_flush_result = m_buffer_pool->disk_manager()->flush();
             if (!disk_flush_result) return false;
             m_wal_manager->flush();
+        }
+
+        // If no active transactions remain and the WAL has grown past 64 KB,
+        // rotate to a brand-new empty segment BEFORE writing CheckpointBegin/End
+        // so the previous active segment can be completely removed below.
+        if (m_wal_manager->active_transactions().empty() &&
+            m_wal_manager->wal_size_bytes() > 64ULL * 1024ULL) {
+            if (!m_wal_manager->rotate_to_fresh_segment()) return false;
         }
 
         LogRecord begin_record(

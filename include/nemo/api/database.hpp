@@ -20,8 +20,14 @@ struct DatabaseConfig {
     // clamped to [32 MB, 8 GB].
     // Set to N * 1024 * 1024 to fix at N MB.
     std::size_t buffer_pool_size{0};
-    std::size_t worker_count{4};
+    // Elastic demand-driven worker pool bounds (never sized by CPU count).
+    // Starts at min_workers (default 1) and scales up to max_workers on load.
+    std::size_t min_workers{1};
+    std::size_t max_workers{4};
+    std::size_t min_connections{1};
     std::size_t connection_pool_size{16};
+    // WAL durability mode: "full" (default strict ACID), "normal" (group commit), or "off".
+    std::string durability{"full"};
 };
 
 struct DatabaseStatistics {
@@ -29,7 +35,10 @@ struct DatabaseStatistics {
     std::size_t active_transactions{0};
     std::size_t active_queries{0};
     std::size_t worker_count{0};
+    std::size_t min_workers{1};
+    std::size_t max_workers{0};
     std::size_t busy_workers{0};
+    std::size_t queued_tasks{0};
     std::size_t buffer_hits{0};
     std::size_t buffer_misses{0};
     std::size_t buffer_pool_frames{0};

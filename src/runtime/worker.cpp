@@ -15,28 +15,29 @@ Worker::~Worker() {
 }
 
 void Worker::start() {
-    if (!m_running.exchange(true)) {
+    if (!m_running.exchange(true, std::memory_order_acq_rel)) {
+        m_finished.store(false, std::memory_order_release);
         m_thread = std::make_unique<std::thread>(&Worker::loop, this);
     }
 }
 
 void Worker::stop() {
-    if (m_running.exchange(false)) {
-        if (m_thread && m_thread->joinable()) {
+    m_running.store(false, std::memory_order_release);
+    if (m_thread && m_thread->joinable()) {
+        if (std::this_thread::get_id() != m_thread->get_id()) {
             m_thread->join();
         }
+        m_thread.reset();
     }
 }
 
 void Worker::loop() {
-    while (m_running.load()) {
+    while (m_running.load(std::memory_order_acquire)) {
         QueryTask task(QueryID{0}, nullptr, nullptr);
         
-        if (!m_pool->wait_for_task(task)) {
+        if (!m_pool->wait_for_task(task, m_id)) {
             break;
         }
-        
-        m_pool->notify_worker_active();
         
         try {
             // Check cancellation before execution
@@ -62,6 +63,9 @@ void Worker::loop() {
         m_metrics.total_queries.fetch_add(1, std::memory_order_relaxed);
         m_pool->notify_worker_idle();
     }
+
+    m_running.store(false, std::memory_order_release);
+    m_finished.store(true, std::memory_order_release);
 }
 
 } // namespace nemo::runtime

@@ -2,6 +2,8 @@
 #define NEMO_STORAGE_RECORD_HEADER_HPP
 
 #include <cstdint>
+#include <cstddef>
+#include <cstring>
 
 #include "nemo/transaction/mvcc_header.hpp"
 
@@ -22,6 +24,19 @@ struct RecordHeader {
     static constexpr std::uint16_t FLAG_HAS_NULLS = 1 << 1;
     static constexpr std::uint16_t FLAG_HAS_VARLEN = 1 << 2;
     static constexpr std::uint16_t FLAG_VARLEN_OFFSETS_INCLUDE_NULLS = 1 << 3;
+    static constexpr std::uint16_t FLAG_COMPACT_HEADER = 1 << 4;
+    static constexpr std::uint16_t FLAG_VARLEN_VARINT = 1 << 5;
+    static constexpr std::size_t COMPACT_HEADER_SIZE = 6; // u32 size + u16 flags
+
+    static inline std::uint16_t read_flags_le(const std::byte* data) noexcept {
+        std::uint16_t f = 0;
+        std::memcpy(&f, data + 4, sizeof(f));
+        return f;
+    }
+
+    static inline std::size_t header_size_for_flags(std::uint16_t f) noexcept {
+        return (f & FLAG_COMPACT_HEADER) != 0 ? COMPACT_HEADER_SIZE : sizeof(RecordHeader);
+    }
 
     bool is_deleted() const noexcept { return (flags & FLAG_DELETED) != 0; }
     void set_deleted(bool v) noexcept { 

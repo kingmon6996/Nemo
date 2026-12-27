@@ -1448,22 +1448,24 @@ inline bool read_fixed_numeric_raw(
     const storage::TupleLayout& layout,
     std::size_t col_idx,
     double& out) noexcept {
-    if (col_idx >= layout.column_count() || bytes.size() < sizeof(storage::RecordHeader)) {
+    if (col_idx >= layout.column_count() || bytes.size() < storage::RecordHeader::COMPACT_HEADER_SIZE) {
         return false;
     }
-    const auto* hdr = reinterpret_cast<const storage::RecordHeader*>(bytes.data());
-    const bool has_nulls = (hdr->flags & storage::RecordHeader::FLAG_HAS_NULLS) != 0;
+    const std::uint16_t flags = storage::RecordHeader::read_flags_le(bytes.data());
+    const std::size_t hdr_size = storage::RecordHeader::header_size_for_flags(flags);
+    if (bytes.size() < hdr_size) return false;
+    const bool has_nulls = (flags & storage::RecordHeader::FLAG_HAS_NULLS) != 0;
     if (has_nulls) {
         const std::size_t byte_idx = col_idx / 8;
         const std::size_t bit_idx = col_idx % 8;
-        if (sizeof(storage::RecordHeader) + byte_idx >= bytes.size()) return false;
-        const auto mask = static_cast<std::uint8_t>(bytes[sizeof(storage::RecordHeader) + byte_idx]);
+        if (hdr_size + byte_idx >= bytes.size()) return false;
+        const auto mask = static_cast<std::uint8_t>(bytes[hdr_size + byte_idx]);
         if ((mask & (1u << bit_idx)) != 0) return false;
     }
     const auto& col = layout.column(col_idx);
     if (col.fixed_length == 0) return false;
     const std::size_t null_bytes = has_nulls ? ((layout.column_count() + 7) / 8) : 0;
-    const std::size_t off = sizeof(storage::RecordHeader) + null_bytes + col.offset;
+    const std::size_t off = hdr_size + null_bytes + col.offset;
     if (off + col.fixed_length > bytes.size()) return false;
     const std::byte* ptr = bytes.data() + off;
     switch (col.type) {
@@ -1509,22 +1511,24 @@ inline bool read_fixed_int64_raw(
     const storage::TupleLayout& layout,
     std::size_t col_idx,
     std::int64_t& out) noexcept {
-    if (col_idx >= layout.column_count() || bytes.size() < sizeof(storage::RecordHeader)) {
+    if (col_idx >= layout.column_count() || bytes.size() < storage::RecordHeader::COMPACT_HEADER_SIZE) {
         return false;
     }
-    const auto* hdr = reinterpret_cast<const storage::RecordHeader*>(bytes.data());
-    const bool has_nulls = (hdr->flags & storage::RecordHeader::FLAG_HAS_NULLS) != 0;
+    const std::uint16_t flags = storage::RecordHeader::read_flags_le(bytes.data());
+    const std::size_t hdr_size = storage::RecordHeader::header_size_for_flags(flags);
+    if (bytes.size() < hdr_size) return false;
+    const bool has_nulls = (flags & storage::RecordHeader::FLAG_HAS_NULLS) != 0;
     if (has_nulls) {
         const std::size_t byte_idx = col_idx / 8;
         const std::size_t bit_idx = col_idx % 8;
-        if (sizeof(storage::RecordHeader) + byte_idx >= bytes.size()) return false;
-        const auto mask = static_cast<std::uint8_t>(bytes[sizeof(storage::RecordHeader) + byte_idx]);
+        if (hdr_size + byte_idx >= bytes.size()) return false;
+        const auto mask = static_cast<std::uint8_t>(bytes[hdr_size + byte_idx]);
         if ((mask & (1u << bit_idx)) != 0) return false;
     }
     const auto& col = layout.column(col_idx);
     if (col.fixed_length == 0) return false;
     const std::size_t null_bytes = has_nulls ? ((layout.column_count() + 7) / 8) : 0;
-    const std::size_t off = sizeof(storage::RecordHeader) + null_bytes + col.offset;
+    const std::size_t off = hdr_size + null_bytes + col.offset;
     if (off + col.fixed_length > bytes.size()) return false;
     const std::byte* ptr = bytes.data() + off;
     switch (col.type) {
@@ -1629,9 +1633,10 @@ inline void scan_paged_aggregates_simd(
     };
 
     const std::size_t num_pages = tbl.page_ids.size();
-    const unsigned hw = std::thread::hardware_concurrency();
-    const std::size_t num_threads = (num_pages >= 64)
-        ? std::min<std::size_t>(std::max<unsigned>(1, std::min<unsigned>(4, hw)), num_pages / 16)
+    const std::size_t worker_budget = std::max<std::size_t>(
+        1, db.max_workers.load(std::memory_order_relaxed));
+    const std::size_t num_threads = (worker_budget > 1 && num_pages >= 64)
+        ? std::min<std::size_t>(worker_budget, num_pages / 16)
         : 1;
 
     if (num_threads > 1) {
@@ -4397,9 +4402,13 @@ inline nemo::Result<Result> execute_alter_table(
             }
             tbl->column_indices[to_lower(col_name)] = tbl->columns.size();
             tbl->columns.push_back(meta);
+            tbl->schema_version.fetch_add(1, std::memory_order_release);
             for (std::size_t row_index = 0;
                  row_index < tbl->sample_rows.size(); ++row_index) {
                 auto& row = tbl->sample_rows[row_index];
+                const bool is_deleted = row_index < tbl->row_flags.size() &&
+                    (std::atomic_ref<uint8_t>(tbl->row_flags[row_index]).load(std::memory_order_acquire) & 0x02);
+                if (is_deleted || row.size() + 1 != tbl->columns.size()) continue;
                 row.push_back(def_val);
                 auto stored = state_storage::update_page_row(
                     db, *tbl, row_index, row);
@@ -4425,9 +4434,13 @@ inline nemo::Result<Result> execute_alter_table(
         std::size_t idx = tbl->get_col_idx(col_name);
         if (idx != static_cast<std::size_t>(-1)) {
             tbl->columns.erase(tbl->columns.begin() + idx);
+            tbl->schema_version.fetch_add(1, std::memory_order_release);
             for (std::size_t row_index = 0;
                  row_index < tbl->sample_rows.size(); ++row_index) {
                 auto& row = tbl->sample_rows[row_index];
+                const bool is_deleted = row_index < tbl->row_flags.size() &&
+                    (std::atomic_ref<uint8_t>(tbl->row_flags[row_index]).load(std::memory_order_acquire) & 0x02);
+                if (is_deleted || row.size() != tbl->columns.size() + 1) continue;
                 if (idx < row.size()) row.erase(row.begin() + idx);
                 auto stored = state_storage::update_page_row(
                     db, *tbl, row_index, row);
@@ -4472,6 +4485,7 @@ inline nemo::Result<Result> execute_alter_table(
             std::size_t idx = tbl->get_col_idx(old_col);
             if (idx != static_cast<std::size_t>(-1)) {
                 tbl->columns[idx].name = new_col;
+                tbl->schema_version.fetch_add(1, std::memory_order_release);
                 tbl->column_indices.clear();
                 for (size_t c = 0; c < tbl->columns.size(); ++c) {
                     tbl->column_indices[to_lower(tbl->columns[c].name)] = c;

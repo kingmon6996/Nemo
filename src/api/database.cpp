@@ -10,6 +10,7 @@
 #include "nemo/storage/database_header.hpp"   // Phase 1: DatabaseHeader::SIZE
 #include "nemo/catalog/catalog.hpp"
 #include "nemo/core/constants.hpp"
+#include "nemo/core/version.hpp"
 #include "nemo/wal/wal_manager.hpp"
 #include "nemo/wal/checkpoint_manager.hpp"   // Phase 4
 #include "nemo/wal/recovery_manager.hpp"     // Phase 4
@@ -187,6 +188,11 @@ Result<Database> Database::open(std::string_view path, const DatabaseConfig& con
     db.m_impl->shared_state = std::make_shared<api::SharedDatabaseState>();
     db.m_impl->shared_state->db_path = std::string(path);
 
+    // Record configured worker budget (never derived from CPU count)
+    const std::size_t effective_min_workers = (std::max<std::size_t>)(1, config.min_workers);
+    const std::size_t effective_max_workers = (std::max)(effective_min_workers, config.max_workers);
+    db.m_impl->shared_state->max_workers.store(effective_max_workers, std::memory_order_relaxed);
+
     // -----------------------------------------------------------------------
     // Phase 2: Instantiate DiskManager + BufferPool when a path is provided.
     // The path points to .nemo/<name>/data.nm (resolved by the Python layer).
@@ -353,8 +359,18 @@ Result<Database> Database::open(std::string_view path, const DatabaseConfig& con
                 ? data_path.parent_path() / "wal"
                 : fs::path(data_path.string() + ".wal");
             std::string wal_dir = wal_path.string();
+            wal::DurabilityMode dur_mode = wal::DurabilityMode::Full;
+            if (config.durability == "normal" || config.durability == "NORMAL") {
+                dur_mode = wal::DurabilityMode::Normal;
+            } else if (config.durability == "off" || config.durability == "OFF") {
+                dur_mode = wal::DurabilityMode::Off;
+            } else if (!config.durability.empty() &&
+                       config.durability != "full" &&
+                       config.durability != "FULL") {
+                return Status::InvalidArgument;
+            }
             db.m_impl->wal_manager = std::make_unique<wal::WALManager>(
-                wal_dir, wal::DurabilityMode::Full);
+                wal_dir, dur_mode);
         } catch (const std::exception& error) {
             NEMO_LOG_ERROR("WAL", error.what());
             return Status::IOError;
@@ -445,9 +461,14 @@ Result<Database> Database::open(std::string_view path, const DatabaseConfig& con
 
     db.m_impl->conn_manager = std::make_shared<runtime::ConnectionManager>();
     db.m_impl->conn_pool    = std::make_shared<runtime::ConnectionPool>(
-        db.m_impl->conn_manager, config.connection_pool_size);
+        db.m_impl->conn_manager,
+        config.connection_pool_size,
+        (std::max<std::size_t>)(1, config.min_connections));
     db.m_impl->worker_pool  = std::make_shared<runtime::WorkerPool>(
-        config.worker_count, 1024, db.m_impl->metrics);
+        effective_min_workers,
+        effective_max_workers,
+        1024,
+        db.m_impl->metrics);
     db.m_impl->worker_pool->start();
     if (db.m_impl->checkpoint_manager && db.m_impl->state_ready) {
         auto* impl = db.m_impl.get();
@@ -604,7 +625,10 @@ DatabaseStatistics Database::statistics() const {
     if (m_impl) {
         stats.active_connections = m_impl->conn_manager->active_connections_count();
         stats.worker_count       = m_impl->worker_pool->size();
+        stats.min_workers        = m_impl->worker_pool->min_workers();
+        stats.max_workers        = m_impl->worker_pool->max_workers();
         stats.busy_workers       = m_impl->worker_pool->active_workers();
+        stats.queued_tasks       = m_impl->worker_pool->queued_tasks();
         if (m_impl->buffer_pool) {
             stats.buffer_hits   = m_impl->buffer_pool->stats().cache_hits.load();
             stats.buffer_misses = m_impl->buffer_pool->stats().cache_misses.load();
@@ -624,7 +648,7 @@ Result<void> Database::backup(std::string_view /*path*/) {
 }
 
 std::string Database::engine_version() {
-    return "0.2.3";
+    return std::string(nemo::version());
 }
 
 int Database::format_version() const {

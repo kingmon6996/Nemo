@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_STORAGE_RECORD_VIEW_HPP
 #define NEMO_STORAGE_RECORD_VIEW_HPP
 
@@ -38,11 +41,13 @@ private:
     const TupleLayout& m_layout;
     std::size_t m_header_size{0};
     std::size_t m_fixed_data_offset{0};
+    std::size_t m_compact_int_data_offset{0};
     std::size_t m_var_offset_array{0};
     std::size_t m_var_data_offset{0};
     bool m_has_nulls{false};
     bool m_varlen_offsets_include_nulls{false};
     bool m_varlen_varint{false};
+    bool m_compact_ints{false};
 };
 
 } // namespace nemo::storage

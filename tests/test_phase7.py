@@ -1,3 +1,6 @@
+# Copyright 2026 Pravanjan Roy (kingmon6996)
+# SPDX-License-Identifier: Apache-2.0
+
 """Phase 7 — SIMD aggregate validation.
 
 Final regression suite for the completed aggregate phase. It verifies that
@@ -23,9 +26,7 @@ def _cleanup(name: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-# ---------------------------------------------------------------------------
 # Test 1 — SUM of integers
-# ---------------------------------------------------------------------------
 def test_sum_integers():
     name = _fresh()
     try:
@@ -45,9 +46,7 @@ def test_sum_integers():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 2 — AVG of integers
-# ---------------------------------------------------------------------------
 def test_avg_integers():
     name = _fresh()
     try:
@@ -67,9 +66,7 @@ def test_avg_integers():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 3 — MIN value
-# ---------------------------------------------------------------------------
 def test_min_value():
     name = _fresh()
     try:
@@ -90,9 +87,7 @@ def test_min_value():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 4 — MAX value
-# ---------------------------------------------------------------------------
 def test_max_value():
     name = _fresh()
     try:
@@ -112,9 +107,7 @@ def test_max_value():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 5 — SUM of floats (precision check)
-# ---------------------------------------------------------------------------
 def test_sum_floats():
     name = _fresh()
     try:
@@ -136,9 +129,7 @@ def test_sum_floats():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 6 — AVG of floats
-# ---------------------------------------------------------------------------
 def test_avg_floats():
     name = _fresh()
     try:
@@ -158,9 +149,7 @@ def test_avg_floats():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 7 — Large dataset SUM (exercises SIMD vectorization)
-# ---------------------------------------------------------------------------
 def test_large_sum_simd():
     name = _fresh()
     try:
@@ -183,9 +172,7 @@ def test_large_sum_simd():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 8 — SUM and AVG in one query
-# ---------------------------------------------------------------------------
 def test_sum_and_avg_combined():
     name = _fresh()
     try:
@@ -207,9 +194,7 @@ def test_sum_and_avg_combined():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 9 — Aggregate on negative values
-# ---------------------------------------------------------------------------
 def test_aggregate_negative_values():
     name = _fresh()
     try:
@@ -234,9 +219,7 @@ def test_aggregate_negative_values():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 10 — COUNT(*) baseline (not SIMD but confirms agg dispatch works)
-# ---------------------------------------------------------------------------
 def test_count_star():
     name = _fresh()
     try:

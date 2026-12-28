@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include <gtest/gtest.h>
 #include "nemo/runtime/connection_pool.hpp"
 #include "nemo/runtime/connection_lease.hpp"

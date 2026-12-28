@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/runtime/worker_pool.hpp"
 #include <algorithm>
 
@@ -86,6 +89,17 @@ void WorkerPool::set_idle_timeout(std::chrono::milliseconds timeout) {
         m_idle_timeout = timeout;
         m_cv_tasks.notify_all();
     }
+}
+
+void WorkerPool::set_max_workers(std::size_t max_workers) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_max_workers = std::max(m_min_workers, max_workers);
+    m_cv_tasks.notify_all();
+}
+
+std::size_t WorkerPool::max_workers() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_max_workers;
 }
 
 bool WorkerPool::submit(QueryTask task, bool block_if_full) {

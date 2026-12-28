@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_TRANSACTION_TRANSACTION_CONTEXT_HPP
 #define NEMO_TRANSACTION_TRANSACTION_CONTEXT_HPP
 

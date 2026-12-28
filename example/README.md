@@ -1,10 +1,10 @@
 # Nemo Python SDK Examples Guide
 
-This directory contains **59 comprehensive, self-contained executable examples** covering every operational capability, relational feature, SQL function, concurrency model, and analytical pipeline in the **Nemo** database engine (`nemo-py`).
+This directory contains **63 comprehensive, self-contained executable examples** covering every operational capability, relational feature, SQL function, concurrency model, and analytical pipeline in the **Nemo** database engine (`nemo-py`).
 
 ---
 
-## Complete Index of Examples (1 – 59)
+## Complete Index of Examples (1 – 63)
 
 ### Category 1: Core Operations & Table Schemas
 | Example | Topic / Feature Demonstrated | Run Command |
@@ -101,9 +101,17 @@ This directory contains **59 comprehensive, self-contained executable examples**
 ### Category 10: Adaptive Workers, Durability Modes & Storage Reclamation
 | Example | Topic / Feature Demonstrated | Run Command |
 | :--- | :--- | :--- |
-| **`example_57.py`** | Demand-driven adaptive worker threads (`min_workers=1`, `max_workers`), lazy connection pooling (`min_connections=1`, `max_connections`), and live `db._db.statistics()`. | `python example/example_57.py` |
+| **`example_57.py`** | Connection-driven dynamic worker scaling (no `min_workers`/`max_workers` inputs), lazy connection pooling (`min_connections=1`, `max_connections`), and live `db._db.statistics()`. | `python example/example_57.py` |
 | **`example_58.py`** | Configurable WAL durability modes (`full`, `normal`, `off`) and direct `CompiledInsertPlan`-bound `PreparedStatement` single-writer throughput. | `python example/example_58.py` |
-| **`example_59.py`** | Active WAL segment rotation & truncation on `db.checkpoint()`, compact on-disk row format, and trailing-page reclamation via SQL `VACUUM`. | `python example/example_59.py` |
+| **`example_59.py`** | Active WAL segment rotation & truncation on `db.checkpoint()`, compact on-disk row format, and storage reclamation via SQL `VACUUM`. | `python example/example_59.py` |
+
+### Category 11: Server-Safe RAM, True Compaction & Analytical Pipelines
+| Example | Topic / Feature Demonstrated | Run Command |
+| :--- | :--- | :--- |
+| **`example_60.py`** | Server-safe `512 MB` auto buffer pool cap, explicit `buffer_pool_mb` / `write_buffer_mb` overrides, `dirty_frames` telemetry, and batched `flush()`. | `python example/example_60.py` |
+| **`example_61.py`** | Full live-row `VACUUM` compaction after 50% fragmented deletes across every page, zigzag varint footprint, and WAL truncation across reopen. | `python example/example_61.py` |
+| **`example_62.py`** | High-concurrency mixed reader/writer pooling with cross-connection read-your-own-writes consistency and lock-free `O(1)` `COUNT(*)`. | `python example/example_62.py` |
+| **`example_63.py`** | Analytical SQL pipeline combining `SELECT DISTINCT`, table-aliased `INNER`/`LEFT JOIN`s, `CTE` aggregates, `ARRAY_SUM()`, sparse PK range scans, and `extract_columnar()`. | `python example/example_63.py` |
 
 ---
 
@@ -121,9 +129,9 @@ Each example is a standalone executable script that:
 # Run any individual example
 python example/example_1.py
 python example/example_20.py
-python example/example_40.py
-python example/example_50.py
+python example/example_60.py
+python example/example_63.py
 
-# Run all 59 examples sequentially
-python -c "import subprocess, sys; [subprocess.run([sys.executable, f'example/example_{i}.py'], check=True) for i in range(1, 57)]"
+# Run all 63 examples sequentially
+python -c "import subprocess, sys; [subprocess.run([sys.executable, f'example/example_{i}.py'], check=True) for i in range(1, 64)]"
 ```

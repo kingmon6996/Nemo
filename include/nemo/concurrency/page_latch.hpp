@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_CONCURRENCY_PAGE_LATCH_HPP
 #define NEMO_CONCURRENCY_PAGE_LATCH_HPP
 

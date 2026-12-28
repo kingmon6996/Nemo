@@ -16,9 +16,7 @@ import sys
 import shutil
 import pytest
 
-# ---------------------------------------------------------------------------
 # Helpers
-# ---------------------------------------------------------------------------
 
 def _db_root(cwd: str, name: str) -> str:
     return os.path.join(cwd, ".nemo", name)
@@ -28,7 +26,6 @@ def _cleanup(cwd: str, name: str) -> None:
     if os.path.exists(db_dir):
         shutil.rmtree(db_dir, ignore_errors=True)
 
-# ---------------------------------------------------------------------------
 
 def test_connect_auto_buffer_pool():
     """connect() with no buffer_pool_mb must succeed using auto-detected RAM."""
@@ -177,9 +174,7 @@ def test_context_manager_flushes_on_exit():
         _cleanup(cwd, name)
 
 
-# ---------------------------------------------------------------------------
 # Main entry point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     print("=" * 60)

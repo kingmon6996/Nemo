@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/types/dict.hpp"
 #include "nemo/types/value.hpp"
 #include <unordered_map>

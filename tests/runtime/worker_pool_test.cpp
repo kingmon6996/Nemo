@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include <gtest/gtest.h>
 #include "nemo/runtime/worker_pool.hpp"
 #include "nemo/runtime/runtime_metrics.hpp"
@@ -102,6 +105,7 @@ TEST(WorkerPoolTest, SequentialWorkStaysAtSingleWorker) {
             })));
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [&] { return done; });
+        wait_until([&] { return pool.active_workers() == 0; }, 500ms);
         EXPECT_EQ(pool.size(), 1u);
     }
 

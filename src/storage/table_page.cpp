@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/storage/table_page.hpp"
 #include "nemo/storage/slot.hpp"
 #include "nemo/storage/page_header.hpp"
@@ -98,8 +101,6 @@ Result<RecordID> TablePage::insert(std::span<const std::byte> record_bytes) {
     if (required_space > free_space()) {
         // Not enough space. Could compact, but let's assume we do compaction elsewhere
         // or just return exhausted. We will try compacting first if there is fragmentation.
-        // Actually, let's just compact automatically if we suspect fragmentation might free enough space.
-        // For simplicity, we just return BufferPoolExhausted. The Heap manages compaction.
         return nemo::Status::InternalError; // BufferPoolExhausted
     }
 
@@ -330,7 +331,6 @@ Result<void> TablePage::compact() {
     return {};
 }
 
-// Removed duplicate page_size
 
 void TablePage::set_lsn(wal::LSN lsn) {
     auto hdr = m_handle.get().read_header();

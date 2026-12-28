@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/api/database.hpp"
 #include "nemo/api/connection.hpp"
 #include "nemo/runtime/connection_manager.hpp"
@@ -33,9 +36,7 @@
 #  include <windows.h>
 #endif
 
-// ---------------------------------------------------------------------------
 // Platform RAM detection (Phase 2)
-// ---------------------------------------------------------------------------
 #if defined(_WIN32)
 #  include <windows.h>
 #elif defined(__APPLE__)
@@ -166,6 +167,8 @@ public:
     std::unique_ptr<catalog::Catalog>                catalog;
     bool recovery_complete{false};                                         // Phase 4
     bool state_ready{false};
+    std::uint64_t last_checkpoint_wal_lsn{0};
+    bool has_clean_checkpoint{false};
 
     runtime::RuntimeMetrics metrics;
     std::shared_ptr<runtime::ConnectionManager> conn_manager;
@@ -188,23 +191,23 @@ Result<Database> Database::open(std::string_view path, const DatabaseConfig& con
     db.m_impl->shared_state = std::make_shared<api::SharedDatabaseState>();
     db.m_impl->shared_state->db_path = std::string(path);
 
-    // Record configured worker budget (never derived from CPU count)
-    const std::size_t effective_min_workers = (std::max<std::size_t>)(1, config.min_workers);
-    const std::size_t effective_max_workers = (std::max)(effective_min_workers, config.max_workers);
-    db.m_impl->shared_state->max_workers.store(effective_max_workers, std::memory_order_relaxed);
+    // Connection-driven dynamic worker ceiling (no user min/max writer input).
+    const std::size_t effective_min_connections = (std::max<std::size_t>)(1, config.min_connections);
+    const std::size_t effective_max_connections = (std::max)(effective_min_connections, config.connection_pool_size);
+    db.m_impl->shared_state->max_connections.store(effective_max_connections, std::memory_order_relaxed);
 
-    // -----------------------------------------------------------------------
-    // Phase 2: Instantiate DiskManager + BufferPool when a path is provided.
+    // Instantiate DiskManager + BufferPool when a path is provided.
     // The path points to .nemo/<name>/data.nm (resolved by the Python layer).
-    // -----------------------------------------------------------------------
     if (!path.empty()) {
         namespace fs = std::filesystem;
         const fs::path data_path(path);
 
-        // Compute pool parameters
-        // config.buffer_pool_size == 0 → auto-detect (1/4 available RAM).
-        // A nonzero value is an exact byte request before clamping.
+        // Compute pool parameters:
+        // config.buffer_pool_size == 0 -> auto-detect 1/4 available RAM, capped at [32 MB, 512 MB].
+        // Explicit nonzero value overrides the 512 MB auto cap (clamped to [32 MB, 8 GB]).
         std::size_t pool_bytes = compute_buffer_pool_bytes(config.buffer_pool_size);
+        std::size_t write_buf_bytes = core::compute_write_buffer_bytes(
+            config.write_buffer_size, pool_bytes);
         std::size_t page_size = core::DEFAULT_PAGE_SIZE;
         std::size_t frame_count = bytes_to_frame_count(pool_bytes, page_size);
 
@@ -370,7 +373,7 @@ Result<Database> Database::open(std::string_view path, const DatabaseConfig& con
                 return Status::InvalidArgument;
             }
             db.m_impl->wal_manager = std::make_unique<wal::WALManager>(
-                wal_dir, dur_mode);
+                wal_dir, dur_mode, wal::WALManager::MAX_SEGMENT_SIZE, write_buf_bytes);
         } catch (const std::exception& error) {
             NEMO_LOG_ERROR("WAL", error.what());
             return Status::IOError;
@@ -392,13 +395,11 @@ Result<Database> Database::open(std::string_view path, const DatabaseConfig& con
         db.m_impl->shared_state->buffer_pool = db.m_impl->buffer_pool.get();
         db.m_impl->shared_state->wal_manager = db.m_impl->wal_manager.get();
 
-        // Phase 3: inject WAL manager into SharedDatabaseState so the connection
+        // inject WAL manager into SharedDatabaseState so the connection
         // layer can append log records for every write.
 
-        // -----------------------------------------------------------------------
-        // Phase 4: Construct TransactionManager, CheckpointManager, RecoveryManager
+        // Construct TransactionManager, CheckpointManager, RecoveryManager
         // Recovery must finish before page-backed SQL state is loaded.
-        // -----------------------------------------------------------------------
         try {
             // TransactionManager: LockManager is nullptr until Phase 5
             db.m_impl->txn_manager =
@@ -462,11 +463,12 @@ Result<Database> Database::open(std::string_view path, const DatabaseConfig& con
     db.m_impl->conn_manager = std::make_shared<runtime::ConnectionManager>();
     db.m_impl->conn_pool    = std::make_shared<runtime::ConnectionPool>(
         db.m_impl->conn_manager,
-        config.connection_pool_size,
-        (std::max<std::size_t>)(1, config.min_connections));
+        effective_max_connections,
+        effective_min_connections);
+    // Starts with 1 idle worker and scales dynamically up to effective_max_connections on load.
     db.m_impl->worker_pool  = std::make_shared<runtime::WorkerPool>(
-        effective_min_workers,
-        effective_max_workers,
+        1,
+        effective_max_connections,
         1024,
         db.m_impl->metrics);
     db.m_impl->worker_pool->start();
@@ -519,31 +521,54 @@ Result<void> Database::close() {
             m_impl->checkpoint_worker_cv.notify_all();
             m_impl->checkpoint_worker.join();
         }
-        // Flush the WAL before persist_state can flush dirty data pages.
-        if (m_impl->wal_manager) {
-            try {
-                m_impl->wal_manager->flush();
-            } catch (const std::exception& error) {
-                NEMO_LOG_ERROR("WAL", error.what());
-                if (close_status == Status::OK) close_status = Status::IOError;
+        if (m_impl->shared_state) {
+            auto drain_res = api::drain_all_pending_writes(*m_impl->shared_state);
+            if (!drain_res && close_status == Status::OK) {
+                close_status = drain_res.error();
             }
         }
-        if (close_status == Status::OK && m_impl->state_ready &&
-            m_impl->shared_state) {
-            auto persist_result = m_impl->shared_state->persist_state();
-            if (!persist_result) close_status = persist_result.error();
+        const bool wal_unchanged = m_impl->wal_manager == nullptr ||
+            (m_impl->has_clean_checkpoint &&
+             m_impl->wal_manager->get_flushed_lsn().value() == m_impl->last_checkpoint_wal_lsn &&
+             m_impl->wal_manager->next_lsn() == m_impl->last_checkpoint_wal_lsn + 1 &&
+             m_impl->wal_manager->active_transactions().empty());
+        const bool pool_clean = !m_impl->buffer_pool ||
+            m_impl->buffer_pool->dirty_frame_count() == 0;
+        const bool meta_clean = !m_impl->shared_state ||
+            !m_impl->shared_state->metadata_dirty.load(std::memory_order_acquire);
+        const bool already_checkpointed =
+            m_impl->state_ready && m_impl->has_clean_checkpoint &&
+            pool_clean && meta_clean && wal_unchanged;
+
+        if (!already_checkpointed) {
+            // Flush the WAL before persist_state can flush dirty data pages.
+            if (m_impl->wal_manager) {
+                try {
+                    m_impl->wal_manager->flush();
+                } catch (const std::exception& error) {
+                    NEMO_LOG_ERROR("WAL", error.what());
+                    if (close_status == Status::OK) close_status = Status::IOError;
+                }
+            }
+            if (close_status == Status::OK && m_impl->state_ready &&
+                m_impl->shared_state) {
+                auto persist_result = m_impl->shared_state->persist_state();
+                if (!persist_result) close_status = persist_result.error();
+            }
         }
-        // Phase 2: flush all dirty buffer-pool pages to disk before close
+        // flush all dirty buffer-pool pages to disk before close
         if (m_impl->buffer_pool) {
             if (m_impl->state_ready) {
-                auto flush_result = m_impl->buffer_pool->flush_all();
-                if (!flush_result && close_status == Status::OK) {
-                    close_status = flush_result.error();
-                }
-                if (close_status == Status::OK &&
-                    m_impl->checkpoint_manager &&
-                    !m_impl->checkpoint_manager->perform_checkpoint()) {
-                    close_status = Status::IOError;
+                if (!already_checkpointed) {
+                    auto flush_result = m_impl->buffer_pool->flush_all();
+                    if (!flush_result && close_status == Status::OK) {
+                        close_status = flush_result.error();
+                    }
+                    if (close_status == Status::OK &&
+                        m_impl->checkpoint_manager &&
+                        !m_impl->checkpoint_manager->perform_checkpoint()) {
+                        close_status = Status::IOError;
+                    }
                 }
             } else {
                 m_impl->buffer_pool->discard_dirty_pages();
@@ -575,7 +600,11 @@ Result<void> Database::close() {
 
 Result<void> Database::flush() {
     if (m_impl && m_impl->state_ready) {
-        // Phase 3: flush WAL first (WAL-before-data)
+        if (m_impl->shared_state) {
+            auto drain_res = api::drain_all_pending_writes(*m_impl->shared_state);
+            if (!drain_res) return drain_res.error();
+        }
+        // flush WAL first (WAL-before-data)
         if (m_impl->wal_manager) {
             try {
                 m_impl->wal_manager->flush();
@@ -613,6 +642,10 @@ Result<void> Database::checkpoint() {
         !m_impl->checkpoint_manager->perform_checkpoint()) {
         return Status::IOError;
     }
+    if (m_impl->wal_manager) {
+        m_impl->last_checkpoint_wal_lsn = m_impl->wal_manager->get_flushed_lsn().value();
+        m_impl->has_clean_checkpoint = true;
+    }
     return {};
 }
 
@@ -624,15 +657,23 @@ DatabaseStatistics Database::statistics() const {
     DatabaseStatistics stats;
     if (m_impl) {
         stats.active_connections = m_impl->conn_manager->active_connections_count();
+        stats.max_connections    = m_impl->conn_pool ? m_impl->conn_pool->max_connections() : 0;
         stats.worker_count       = m_impl->worker_pool->size();
-        stats.min_workers        = m_impl->worker_pool->min_workers();
-        stats.max_workers        = m_impl->worker_pool->max_workers();
         stats.busy_workers       = m_impl->worker_pool->active_workers();
         stats.queued_tasks       = m_impl->worker_pool->queued_tasks();
+        if (m_impl->shared_state) {
+            stats.pending_write_batches =
+                m_impl->shared_state->pending_write_batches.load(std::memory_order_relaxed);
+        }
         if (m_impl->buffer_pool) {
-            stats.buffer_hits   = m_impl->buffer_pool->stats().cache_hits.load();
-            stats.buffer_misses = m_impl->buffer_pool->stats().cache_misses.load();
+            stats.buffer_hits        = m_impl->buffer_pool->stats().cache_hits.load();
+            stats.buffer_misses      = m_impl->buffer_pool->stats().cache_misses.load();
             stats.buffer_pool_frames = m_impl->buffer_pool->frame_count();
+            stats.buffer_pool_bytes  = m_impl->buffer_pool->memory_bytes();
+            stats.dirty_frames       = m_impl->buffer_pool->dirty_frame_count();
+        }
+        if (m_impl->wal_manager) {
+            stats.write_buffer_bytes = m_impl->wal_manager->buffer_capacity();
         }
         stats.recovery_complete = m_impl->recovery_complete;  // Phase 4
     }

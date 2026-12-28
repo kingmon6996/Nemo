@@ -1,8 +1,11 @@
+# Copyright 2026 Pravanjan Roy (kingmon6996)
+# SPDX-License-Identifier: Apache-2.0
+
 cmake_minimum_required(VERSION 3.20)
 
 project(
     Nemo
-    VERSION 0.2.5
+    VERSION 0.2.6
     DESCRIPTION "Nemo: A high-performance embedded relational database engine"
     LANGUAGES CXX
 )

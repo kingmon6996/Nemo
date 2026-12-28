@@ -1,3 +1,6 @@
+# Copyright 2026 Pravanjan Roy (kingmon6996)
+# SPDX-License-Identifier: Apache-2.0
+
 # CMake Options for Nemo
 
 option(NEMO_BUILD_TESTS "Build Nemo tests" ON)

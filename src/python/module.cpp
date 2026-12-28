@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/chrono.h>
@@ -377,11 +380,7 @@ PYBIND11_MODULE(_nemo, m) {
     py::class_<nemo::DatabaseConfig>(m, "DatabaseConfig")
         .def(py::init<>())
         .def_readwrite("buffer_pool_size", &nemo::DatabaseConfig::buffer_pool_size)
-        .def_readwrite("min_workers", &nemo::DatabaseConfig::min_workers)
-        .def_readwrite("max_workers", &nemo::DatabaseConfig::max_workers)
-        .def_property("worker_count",
-            [](const nemo::DatabaseConfig& c) { return c.max_workers; },
-            [](nemo::DatabaseConfig& c, std::size_t v) { c.max_workers = v; })
+        .def_readwrite("write_buffer_size", &nemo::DatabaseConfig::write_buffer_size)
         .def_readwrite("min_connections", &nemo::DatabaseConfig::min_connections)
         .def_readwrite("connection_pool_size", &nemo::DatabaseConfig::connection_pool_size)
         .def_readwrite("durability", &nemo::DatabaseConfig::durability);
@@ -773,50 +772,109 @@ PYBIND11_MODULE(_nemo, m) {
                 return nullptr;
             };
 
+            auto fast_py_to_value = [](PyObject* obj) -> nemo::types::Value {
+                if (obj == Py_None) return nemo::types::Value();
+                if (obj == Py_True) return nemo::types::Value(true);
+                if (obj == Py_False) return nemo::types::Value(false);
+                if (PyLong_CheckExact(obj)) {
+                    int overflow = 0;
+                    const long long v = PyLong_AsLongLongAndOverflow(obj, &overflow);
+                    if (overflow == 0) {
+                        if (v >= std::numeric_limits<std::int16_t>::min() &&
+                            v <= std::numeric_limits<std::int16_t>::max()) {
+                            return nemo::types::Value(static_cast<std::int16_t>(v));
+                        }
+                        if (v >= std::numeric_limits<std::int32_t>::min() &&
+                            v <= std::numeric_limits<std::int32_t>::max()) {
+                            return nemo::types::Value(static_cast<std::int32_t>(v));
+                        }
+                        return nemo::types::Value(static_cast<std::int64_t>(v));
+                    }
+                    PyErr_Clear();
+                } else if (PyFloat_CheckExact(obj)) {
+                    return nemo::types::Value(PyFloat_AS_DOUBLE(obj));
+                } else if (PyUnicode_CheckExact(obj)) {
+                    Py_ssize_t len = 0;
+                    const char* ptr = PyUnicode_AsUTF8AndSize(obj, &len);
+                    if (ptr) {
+                        return nemo::types::Value(
+                            std::string(ptr, static_cast<std::size_t>(len)),
+                            nemo::types::TypeID::Text);
+                    }
+                    PyErr_Clear();
+                }
+                return py_to_value(py::handle(obj));
+            };
+
+            constexpr Py_ssize_t PY_BATCH_SLAB = 16384;
             bool fast_uniform = (PyList_Check(seq_raw) || PyTuple_Check(seq_raw));
             std::size_t arity = 0;
-            std::size_t valid_rows = 0;
             std::vector<nemo::types::Value> flat_values;
             if (fast_uniform) {
+                PyObject* first_item = nullptr;
                 for (Py_ssize_t i = 0; i < seq_len; ++i) {
                     PyObject* item = get_seq_item(i);
                     if (!item || item == Py_None) continue;
-                    const bool is_tuple = PyTuple_Check(item);
-                    const bool is_list = !is_tuple && PyList_Check(item);
-                    if (!is_tuple && !is_list) {
-                        fast_uniform = false;
-                        break;
-                    }
-                    const Py_ssize_t item_len = is_tuple
-                        ? PyTuple_GET_SIZE(item)
-                        : PyList_GET_SIZE(item);
-                    if (item_len == 0) continue;
-                    if (arity == 0) {
-                        arity = static_cast<std::size_t>(item_len);
-                        flat_values.reserve(static_cast<std::size_t>(seq_len) * arity);
-                    } else if (static_cast<std::size_t>(item_len) != arity) {
-                        fast_uniform = false;
-                        break;
-                    }
-                    PyObject** items_ptr = is_tuple
-                        ? reinterpret_cast<PyTupleObject*>(item)->ob_item
-                        : reinterpret_cast<PyListObject*>(item)->ob_item;
-                    for (Py_ssize_t j = 0; j < item_len; ++j) {
-                        flat_values.push_back(py_to_value(py::handle(items_ptr[j])));
-                    }
-                    ++valid_rows;
+                    first_item = item;
+                    break;
                 }
-            }
-
-            if (fast_uniform && arity > 0 && valid_rows > 0) {
-                py::gil_scoped_release release;
-                auto res = self.execute_batch(
-                    sql,
-                    std::span<nemo::types::Value>(flat_values.data(), flat_values.size()),
-                    valid_rows,
-                    arity);
-                if (!res) throw std::runtime_error("Execute failed");
-                return;
+                if (first_item && (PyTuple_Check(first_item) || PyList_Check(first_item))) {
+                    const Py_ssize_t first_len = PyTuple_Check(first_item)
+                        ? PyTuple_GET_SIZE(first_item)
+                        : PyList_GET_SIZE(first_item);
+                    if (first_len > 0) {
+                        arity = static_cast<std::size_t>(first_len);
+                        const std::size_t slab_rows = static_cast<std::size_t>(
+                            std::min<Py_ssize_t>(seq_len, PY_BATCH_SLAB));
+                        flat_values.reserve(slab_rows * arity);
+                        Py_ssize_t i = 0;
+                        while (i < seq_len && fast_uniform) {
+                            flat_values.clear();
+                            std::size_t valid_rows = 0;
+                            const Py_ssize_t slab_end = std::min<Py_ssize_t>(seq_len, i + PY_BATCH_SLAB);
+                            for (; i < slab_end; ++i) {
+                                PyObject* item = get_seq_item(i);
+                                if (!item || item == Py_None) continue;
+                                const bool is_tuple = PyTuple_CheckExact(item);
+                                const bool is_list = !is_tuple && PyList_CheckExact(item);
+                                if (!is_tuple && !is_list) {
+                                    if (!PyTuple_Check(item) && !PyList_Check(item)) {
+                                        fast_uniform = false;
+                                        break;
+                                    }
+                                }
+                                const Py_ssize_t item_len = (is_tuple || PyTuple_Check(item))
+                                    ? PyTuple_GET_SIZE(item)
+                                    : PyList_GET_SIZE(item);
+                                if (item_len == 0) continue;
+                                if (static_cast<std::size_t>(item_len) != arity) {
+                                    fast_uniform = false;
+                                    break;
+                                }
+                                PyObject** items_ptr = (is_tuple || PyTuple_Check(item))
+                                    ? reinterpret_cast<PyTupleObject*>(item)->ob_item
+                                    : reinterpret_cast<PyListObject*>(item)->ob_item;
+                                for (Py_ssize_t j = 0; j < item_len; ++j) {
+                                    flat_values.push_back(fast_py_to_value(items_ptr[j]));
+                                }
+                                ++valid_rows;
+                            }
+                            if (!fast_uniform) break;
+                            if (valid_rows > 0) {
+                                py::gil_scoped_release release;
+                                auto res = self.execute_batch(
+                                    sql,
+                                    std::span<nemo::types::Value>(flat_values.data(), flat_values.size()),
+                                    valid_rows,
+                                    arity);
+                                if (!res) throw std::runtime_error("Execute failed");
+                            }
+                        }
+                        if (fast_uniform) return;
+                    }
+                } else {
+                    fast_uniform = false;
+                }
             }
 
             auto to_values = [](py::handle h) {
@@ -865,7 +923,7 @@ PYBIND11_MODULE(_nemo, m) {
             if (!tbl) return py::list();
 
             std::unique_lock<std::shared_mutex> lock(tbl->mutex);
-            std::size_t popped_count = std::min(count, tbl->total_rows);
+            std::size_t popped_count = std::min(count, tbl->total_rows.load());
             if (popped_count == 0) return py::list();
 
             PyObject* py_list = PyList_New(popped_count);
@@ -1130,15 +1188,18 @@ PYBIND11_MODULE(_nemo, m) {
         .def("statistics", [](nemo::Database& self) {
             auto s = self.statistics();
             py::dict d;
-            d["active_connections"] = s.active_connections;
-            d["worker_count"]       = s.worker_count;
-            d["min_workers"]        = s.min_workers;
-            d["max_workers"]        = s.max_workers;
-            d["busy_workers"]       = s.busy_workers;
-            d["queued_tasks"]       = s.queued_tasks;
+            d["active_connections"]    = s.active_connections;
+            d["max_connections"]       = s.max_connections;
+            d["worker_count"]          = s.worker_count;
+            d["busy_workers"]          = s.busy_workers;
+            d["queued_tasks"]          = s.queued_tasks;
+            d["pending_write_batches"] = s.pending_write_batches;
             d["buffer_hits"]        = s.buffer_hits;
             d["buffer_misses"]      = s.buffer_misses;
             d["buffer_pool_frames"] = s.buffer_pool_frames;
+            d["buffer_pool_bytes"]  = s.buffer_pool_bytes;
+            d["write_buffer_bytes"] = s.write_buffer_bytes;
+            d["dirty_frames"]       = s.dirty_frames;
             d["recovery_complete"]  = s.recovery_complete;
             return d;
         })

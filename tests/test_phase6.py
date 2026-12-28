@@ -1,3 +1,6 @@
+# Copyright 2026 Pravanjan Roy (kingmon6996)
+# SPDX-License-Identifier: Apache-2.0
+
 """Phase 6 — B+ Tree Index validation.
 
 Final regression coverage for the completed index phase:
@@ -25,9 +28,7 @@ def _cleanup(name: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-# ---------------------------------------------------------------------------
 # Test 1 — CREATE INDEX succeeds without error
-# ---------------------------------------------------------------------------
 def test_create_index_no_error():
     name = _fresh()
     try:
@@ -41,9 +42,7 @@ def test_create_index_no_error():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 2 — CREATE INDEX on existing data: lookup finds all pre-existing rows
-# ---------------------------------------------------------------------------
 def test_create_index_on_existing_data():
     name = _fresh()
     try:
@@ -68,9 +67,7 @@ def test_create_index_on_existing_data():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 3 — INSERT after CREATE INDEX: new row appears in index lookup
-# ---------------------------------------------------------------------------
 def test_insert_after_create_index():
     name = _fresh()
     try:
@@ -93,9 +90,7 @@ def test_insert_after_create_index():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 4 — DROP INDEX succeeds without error
-# ---------------------------------------------------------------------------
 def test_drop_index_no_error():
     name = _fresh()
     try:
@@ -110,9 +105,7 @@ def test_drop_index_no_error():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 5 — CREATE UNIQUE INDEX registers as unique
-# ---------------------------------------------------------------------------
 def test_create_unique_index():
     name = _fresh()
     try:
@@ -133,9 +126,7 @@ def test_create_unique_index():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 6 — Index on INTEGER column: point lookup returns correct rows
-# ---------------------------------------------------------------------------
 def test_index_on_integer_column():
     name = _fresh()
     try:
@@ -156,9 +147,7 @@ def test_index_on_integer_column():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 7 — Index on TEXT column: point lookup returns correct rows
-# ---------------------------------------------------------------------------
 def test_index_on_text_column():
     name = _fresh()
     try:
@@ -179,9 +168,7 @@ def test_index_on_text_column():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 8 — Multiple indexes on same table coexist
-# ---------------------------------------------------------------------------
 def test_multiple_indexes_coexist():
     name = _fresh()
     try:
@@ -206,9 +193,7 @@ def test_multiple_indexes_coexist():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 9 — After DELETE, index no longer returns deleted row
-# ---------------------------------------------------------------------------
 def test_delete_invalidates_index():
     name = _fresh()
     try:
@@ -236,9 +221,7 @@ def test_delete_invalidates_index():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 10 — DROP TABLE also removes its indexes (no stale entries)
-# ---------------------------------------------------------------------------
 def test_drop_table_removes_indexes():
     name = _fresh()
     try:

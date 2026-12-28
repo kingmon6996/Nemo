@@ -11,15 +11,29 @@ The only entry point for opening a Nemo database.
 ```python
 import nemo
 
-db = nemo.connect(name: str, buffer_pool_mb: int | None = None)
+db = nemo.connect(
+    name: str,
+    buffer_pool_mb: int | None = None,
+    write_buffer_mb: int | None = None,
+    min_connections: int = 1,
+    max_connections: int = 16,
+    durability: str = "full",
+)
 ```
 
 ### Parameters
 
-| Parameter | Type | Required | Description |
+| Parameter | Type | Default | Description |
 |:---|:---|:---|:---|
-| `name` | `str` | ✅ Yes | Plain database name. No extension, no path, no dots. |
-| `buffer_pool_mb` | `int \| None` | No | RAM limit for the buffer pool in MB. Defaults to 1/4 of available system RAM (auto-detected), clamped 32 MB – 8 GB. |
+| `name` | `str` | Required | Plain database name. No extension, no path, no dots. |
+| `buffer_pool_mb` | `int \| None` | `None` (auto) | RAM limit for the buffer pool in MB. Auto-detect uses `clamp(available_ram / 4, 32 MB, 512 MB)` for server safety; explicit overrides allow `[32 MB, 8 GB]`. |
+| `write_buffer_mb` | `int \| None` | `None` (auto) | WAL write buffer size in MB. Auto-sizes to `[4 MB, 16 MB]`; explicit overrides allowed up to `128 MB`. |
+| `min_connections` | `int` | `1` | Minimum lazy connection pool size (`>= 1`). |
+| `max_connections` | `int` | `16` | Maximum connection pool size (`>= min_connections`). Dynamic worker elasticity scales automatically from `max_connections` and load. |
+| `durability` | `str` | `"full"` | WAL durability policy: `"full"` (default, per-commit fsync), `"normal"` (adaptive micro-batch flush), or `"off"` (manual flush). |
+
+> [!NOTE]
+> Manual `min_workers` / `max_workers` arguments were removed in `0.2.5+`. Workers start at `1` idle thread and scale dynamically from connection demand and request bursts.
 
 ### Storage Location
 

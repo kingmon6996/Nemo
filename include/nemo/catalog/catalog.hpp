@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_CATALOG_CATALOG_HPP
 #define NEMO_CATALOG_CATALOG_HPP
 
@@ -29,19 +32,16 @@ public:
     // Validate structural integrity of the catalog caches.
     Result<void> validate() const;
 
-    // --- Schema Operations ---
     Result<SchemaID> create_schema(const std::string& name);
     Result<void> drop_schema(SchemaID schema_id);
     Result<SchemaMetadata> find_schema(const std::string& name) const;
 
-    // --- Table Operations ---
     Result<TableID> create_table(SchemaID schema_id, const std::string& table_name, const TableSchema& schema);
     Result<void> drop_table(TableID table_id);
     
     Result<TableMetadata> find_table(TableID table_id) const;
     Result<TableMetadata> find_table(SchemaID schema_id, const std::string& table_name) const;
 
-    // --- Index Operations ---
     Result<IndexID> create_index(TableID table_id, const std::string& index_name, 
                                  const std::vector<ColumnID>& columns, bool unique);
     Result<void> drop_index(IndexID index_id);

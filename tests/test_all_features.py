@@ -72,9 +72,7 @@ class TestAllFeatures(unittest.TestCase):
                 try: os.remove(p)
                 except OSError: pass
 
-    # =========================================================================
     # 1. New Datatypes
-    # =========================================================================
     def test_datatypes_creation_and_insertion(self):
         """Test CREATE TABLE with JSONB, ENUM, CHAR, BIT, VARBIT, INET, CIDR, RANGE."""
         sql_create = """
@@ -111,9 +109,7 @@ class TestAllFeatures(unittest.TestCase):
         self.assertEqual(str(row[4]), "10101010")
         self.assertEqual(str(row[5]), "192.168.1.1")
 
-    # =========================================================================
     # 2. JSON & JSONB Extraction Functions
-    # =========================================================================
     def test_json_functions(self):
         # json_extract, json_value, json_keys, json_length, json_contains
         res = self.conn.execute("SELECT json_extract('{\"name\": \"Alice\", \"age\": 30}', '$.name')")
@@ -133,9 +129,7 @@ class TestAllFeatures(unittest.TestCase):
         res = self.conn.execute("SELECT json_contains('{\"role\": \"admin\"}', 'admin')")
         self.assertEqual(res.fetchone()[0], True)
 
-    # =========================================================================
     # 3. ARRAY Functions
-    # =========================================================================
     def test_array_functions(self):
         # array_length, array_get, array_append, array_slice, array_contains, array_sum
         res = self.conn.execute("SELECT array_length('[1, 2, 3, 4, 5]')")
@@ -153,9 +147,7 @@ class TestAllFeatures(unittest.TestCase):
         res = self.conn.execute("SELECT array_sum('[10, 20, 30]')")
         self.assertEqual(res.fetchone()[0], 60)
 
-    # =========================================================================
     # 4. DICT Functions
-    # =========================================================================
     def test_dict_functions(self):
         # dict_get, dict_has_key, dict_size, dict_merge
         res = self.conn.execute("SELECT dict_get('{\"x\": 100, \"y\": 200}', 'x')")
@@ -167,9 +159,7 @@ class TestAllFeatures(unittest.TestCase):
         res = self.conn.execute("SELECT dict_size('{\"a\": 1, \"b\": 2, \"c\": 3}')")
         self.assertEqual(res.fetchone()[0], 3)
 
-    # =========================================================================
     # 5. String, Math, Binary & Utility Functions
-    # =========================================================================
     def test_scalar_utility_functions(self):
         # UPPER, LOWER, CONCAT, COALESCE, ROUND, ABS, HEX
         res = self.conn.execute("SELECT upper('nemo'), lower('ENGINE'), concat('Fast', 'Relational')")
@@ -187,9 +177,7 @@ class TestAllFeatures(unittest.TestCase):
         res = self.conn.execute("SELECT hex_encode('nemo')")
         self.assertEqual(res.fetchone()[0], "6e656d6f")
 
-    # =========================================================================
     # 6. Auto-Incrementing Primary Keys & Multi-row Inserts
-    # =========================================================================
     def test_autoincrement_and_conflict_reconciliation(self):
         self.conn.execute("CREATE TABLE users (id BIGINT AUTOINCREMENT PRIMARY KEY, name TEXT, role TEXT)")
 
@@ -270,9 +258,7 @@ class TestAllFeatures(unittest.TestCase):
         self.assertEqual(len(rows), 200)
         self.assertEqual(len({row[0] for row in rows}), 200)
 
-    # =========================================================================
     # 7. Database-Managed Sequences & Range Allocation
-    # =========================================================================
     def test_sequences_and_range_allocation(self):
         # CREATE SEQUENCE
         self.conn.execute("CREATE SEQUENCE order_seq START WITH 100 INCREMENT BY 5")
@@ -300,9 +286,7 @@ class TestAllFeatures(unittest.TestCase):
         self.assertEqual(start_id2, 11)
         self.assertEqual(end_id2, 15)
 
-    # =========================================================================
     # 8. Persistence across Database Close and Reopen
-    # =========================================================================
     def test_state_persistence_across_restart(self):
         # Create table and insert rows
         self.conn.execute("CREATE TABLE durable_tbl (id BIGINT AUTOINCREMENT PRIMARY KEY, title TEXT)")
@@ -336,9 +320,7 @@ class TestAllFeatures(unittest.TestCase):
         conn_reopened.close()
         db_reopened.close()
 
-    # =========================================================================
     # 9. Asynchronous Connector Support
-    # =========================================================================
     def test_async_connector(self):
         self.conn.close()
         async def run_async():
@@ -357,9 +339,7 @@ class TestAllFeatures(unittest.TestCase):
         asyncio.run(run_async())
         self.conn = self.db.connect_sync()
 
-    # =========================================================================
     # 10. PreparedStatement & Paged-Only (>65,536 rows) Function/DML Regression
-    # =========================================================================
     def test_prepared_statement_and_paged_functions(self):
         self.conn.execute(
             "CREATE TABLE paged_reg (id BIGINT PRIMARY KEY, region TEXT, score DOUBLE, js JSON, uu UUID)"

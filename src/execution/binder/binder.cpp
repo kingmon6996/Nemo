@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/execution/binder/binder.hpp"
 #include "nemo/sql/ast/expressions.hpp"
 #include "nemo/sql/ast/statement.hpp"

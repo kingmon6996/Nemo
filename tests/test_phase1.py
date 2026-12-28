@@ -18,9 +18,7 @@ import sys
 import shutil
 import pytest
 
-# ---------------------------------------------------------------------------
 # Helpers
-# ---------------------------------------------------------------------------
 
 def _nemo_root(cwd: str) -> str:
     return os.path.join(cwd, ".nemo")
@@ -34,7 +32,6 @@ def _cleanup(cwd: str, name: str) -> None:
     if os.path.exists(db_dir):
         shutil.rmtree(db_dir, ignore_errors=True)
 
-# ---------------------------------------------------------------------------
 
 def test_folder_layout_created():
     """connect() must create .nemo/<name>/ with data.nm and wal/ inside."""
@@ -191,9 +188,7 @@ def test_database_name_exposed():
         _cleanup(cwd, name)
 
 
-# ---------------------------------------------------------------------------
 # Main entry point (also runnable with: python tests/test_phase1.py)
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     print("=" * 60)

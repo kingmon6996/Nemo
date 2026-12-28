@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/transaction/transaction_manager.hpp"
 #include "nemo/concurrency/lock_manager.hpp"
 #include "nemo/wal/wal_manager.hpp"

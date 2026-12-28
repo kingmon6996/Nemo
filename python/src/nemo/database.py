@@ -16,7 +16,6 @@
 import os
 import asyncio
 import logging
-import pathlib
 from typing import Optional
 from .syncconnector import SyncConnection, SyncConnectionPool, SyncConnector, SyncConnectorPool
 from .asyncconnector import AsyncConnection, AsyncConnectionPool, AsyncConnector, AsyncConnectorPool
@@ -143,8 +142,7 @@ class Database:
         self,
         name: str,
         buffer_pool_mb: Optional[int] = None,
-        max_workers: int = 4,
-        min_workers: int = 1,
+        write_buffer_mb: Optional[int] = None,
         max_connections: int = 16,
         min_connections: int = 1,
         durability: str = "full",
@@ -156,15 +154,16 @@ class Database:
             name:            Plain database name (no extension, no path).
                              Creates .nemo/<name>/ in the current working directory.
             buffer_pool_mb:  Optional RAM limit for the buffer pool in megabytes.
-                             Defaults to 1/4 of available system RAM (auto-detected).
-            max_workers:     Maximum demand-driven worker threads (default 4).
-                             Starts at min_workers (default 1) and scales up only
-                             under load — never sized by CPU count.
-            min_workers:     Minimum live worker threads kept warm (default 1).
+                             Defaults to 1/4 of available system RAM, capped at
+                             [32 MB, 512 MB]. Explicit values override the 512 MB cap.
+            write_buffer_mb: Optional in-RAM WAL write-buffer size in megabytes.
+                             Defaults to auto (bounded 4-16 MB inside the pool budget).
             max_connections: Maximum concurrent connections in the pool (default 16).
+                             Dynamic writers scale automatically from connections and
+                             incoming request demand (even for one-by-one queries).
             min_connections: Minimum idle connections retained in the pool (default 1).
             durability:      WAL durability mode: "full" (strict per-commit fsync,
-                             default), "normal" (group commit), or "off".
+                             default), "normal" (group commit / dynamic batching), or "off".
         """
         clean_name = _validate_db_name(name)
 
@@ -173,10 +172,10 @@ class Database:
             raise ValueError(
                 f"Invalid durability mode '{durability}'. Expected 'full', 'normal', or 'off'."
             )
-        if min_workers < 1:
-            raise ValueError("min_workers must be >= 1.")
-        if max_workers < min_workers:
-            raise ValueError("max_workers must be >= min_workers.")
+        if buffer_pool_mb is not None and buffer_pool_mb <= 0:
+            raise ValueError("buffer_pool_mb must be > 0 when specified.")
+        if write_buffer_mb is not None and write_buffer_mb <= 0:
+            raise ValueError("write_buffer_mb must be > 0 when specified.")
         if min_connections < 1:
             raise ValueError("min_connections must be >= 1.")
         if max_connections < min_connections:
@@ -190,8 +189,7 @@ class Database:
         self.path = paths["root"]   # expose root folder as the database "path"
         self.is_memory = False
         self._buffer_pool_mb = buffer_pool_mb
-        self._min_workers = int(min_workers)
-        self._max_workers = int(max_workers)
+        self._write_buffer_mb = write_buffer_mb
         self._min_connections = int(min_connections)
         self._max_connections = int(max_connections)
         self._durability = dur_norm
@@ -206,15 +204,17 @@ class Database:
             # Build a native DatabaseConfig so settings flow into C++
             native_config = _native.DatabaseConfig()
             if buffer_pool_mb is not None and buffer_pool_mb > 0:
-                # Pass as bytes; C++ side reads buffer_pool_size in bytes
+                # Pass as bytes; explicit override bypasses the 512 MB auto cap
                 native_config.buffer_pool_size = int(buffer_pool_mb) * 1024 * 1024
             else:
-                # 0 → C++ auto-detects 1/4 of available RAM
+                # 0 → C++ auto-detects 1/4 of available RAM, capped at [32 MB, 512 MB]
                 native_config.buffer_pool_size = 0
-            if hasattr(native_config, "min_workers"):
-                native_config.min_workers = self._min_workers
-            if hasattr(native_config, "max_workers"):
-                native_config.max_workers = self._max_workers
+            if hasattr(native_config, "write_buffer_size"):
+                native_config.write_buffer_size = (
+                    int(write_buffer_mb) * 1024 * 1024
+                    if write_buffer_mb is not None and write_buffer_mb > 0
+                    else 0
+                )
             if hasattr(native_config, "min_connections"):
                 native_config.min_connections = self._min_connections
             if hasattr(native_config, "connection_pool_size"):
@@ -233,7 +233,7 @@ class Database:
             )
             raise
 
-        # Phase 5: advisory process lock file — written after successful open.
+        # advisory process lock file — written after successful open.
         # Best-effort: failure does NOT prevent opening the database.
         self._lock_path = paths["lock"]
         self._lock_fd = None
@@ -242,7 +242,6 @@ class Database:
         except Exception:
             pass
 
-    # --- Synchronous Connector / API ---
     def connect_sync(self) -> SyncConnection:
         return SyncConnection(self._native.connect())
 
@@ -266,7 +265,6 @@ class Database:
             max_connections=max_connections, min_connections=min_connections
         )
 
-    # --- Asynchronous Connector / API ---
     def connect_async(self) -> AsyncConnection:
         loop = asyncio.get_running_loop()
         return AsyncConnection(self._native.connect(), loop)
@@ -300,13 +298,11 @@ class Database:
         if hasattr(self._native, "checkpoint"):
             self._native.checkpoint()
 
-    # ------------------------------------------------------------------
-    # Phase 5: Advisory process lock file
+    # Advisory process lock file
     # Uses an exclusive OS-level file lock on .nemo/<name>/lock so that
     # a second *process* trying to open the same DB sees the lock is held.
     # Threads within the same process share the lock (reference-counted).
     # Non-fatal: if locking fails the database still opens.
-    # ------------------------------------------------------------------
 
     def _acquire_lock(self):
         """Write + advisory-lock the .nemo/<name>/lock file."""
@@ -364,12 +360,17 @@ class Database:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await asyncio.get_running_loop().run_in_executor(None, self.close)
+
 
 def connect(
     name: str,
     buffer_pool_mb: Optional[int] = None,
-    max_workers: int = 4,
-    min_workers: int = 1,
+    write_buffer_mb: Optional[int] = None,
     max_connections: int = 16,
     min_connections: int = 1,
     durability: str = "full",
@@ -383,11 +384,13 @@ def connect(
         name:            Plain database name (letters, digits, underscores).
                          No extension, no path. Example: 'mydb', 'analytics', 'users'.
         buffer_pool_mb:  Optional RAM limit for the buffer pool in megabytes.
-                         Defaults to 1/4 of available system RAM.
-        max_workers:     Maximum demand-driven worker threads (default 4).
-                         Starts at min_workers (1) and scales up only as load grows.
-        min_workers:     Minimum live worker threads (default 1).
+                         Defaults to 1/4 of available system RAM, capped at 512 MB.
+                         Explicit values override the 512 MB auto cap.
+        write_buffer_mb: Optional in-RAM WAL write-buffer size in megabytes.
+                         Defaults to auto (bounded 4-16 MB inside the pool budget).
         max_connections: Maximum concurrent pooled connections (default 16).
+                         Dynamic writers scale automatically from connections and
+                         incoming request load with synchronous fallback.
         min_connections: Minimum idle connections retained in the pool (default 1).
         durability:      WAL durability mode: "full" (default), "normal", or "off".
 
@@ -399,13 +402,12 @@ def connect(
 
     Examples:
         db = nemo.connect("mydb")
-        db = nemo.connect("mydb", buffer_pool_mb=512, max_workers=4, durability="normal")
+        db = nemo.connect("mydb", buffer_pool_mb=512, write_buffer_mb=16, durability="normal")
     """
     return Database(
         name=name,
         buffer_pool_mb=buffer_pool_mb,
-        max_workers=max_workers,
-        min_workers=min_workers,
+        write_buffer_mb=write_buffer_mb,
         max_connections=max_connections,
         min_connections=min_connections,
         durability=durability,

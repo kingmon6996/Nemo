@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_WAL_WAL_MANAGER_HPP
 #define NEMO_WAL_WAL_MANAGER_HPP
 
@@ -40,7 +43,8 @@ public:
 
     explicit WALManager(const std::string& wal_directory,
                         DurabilityMode mode = DurabilityMode::Normal,
-                        std::uint64_t max_segment_size = MAX_SEGMENT_SIZE);
+                        std::uint64_t max_segment_size = MAX_SEGMENT_SIZE,
+                        std::size_t write_buffer_bytes = BUFFER_CAPACITY);
     ~WALManager();
 
     class TransactionScope {
@@ -67,6 +71,11 @@ public:
     // Appends a record to the WAL buffer.
     // Returns the assigned LSN for this record.
     LSN append(LogRecord& record);
+    // Zero-allocation append for arbitrary raw payload spans (reuses caller scratch buffers).
+    LSN append_raw(transaction::TransactionID txn_id,
+                   LogRecordType type,
+                   LSN undo_next_lsn,
+                   std::span<const std::uint8_t> payload);
     // Zero-allocation append for self-contained InsertAutoCommit records.
     LSN append_autocommit(transaction::TransactionID txn_id,
                           std::span<const std::uint8_t> payload);
@@ -74,6 +83,8 @@ public:
 
     // Ensures all log records up to and including the given LSN are safely flushed to durable storage.
     void flush_up_to(LSN target_lsn);
+    // Immediate WAL-before-data flush without waiting on GROUP_COMMIT_WINDOW in Normal mode.
+    void flush_up_to_immediate(LSN target_lsn);
 
     // Durability-aware commit flush:
     //   Full   -> strict flush_up_to(target_lsn) (fsync + leader-follower group commit)
@@ -92,7 +103,9 @@ public:
 
     // Returns the highest LSN that is guaranteed to be durable.
     LSN get_flushed_lsn() const { return LSN(m_flushed_lsn.load(std::memory_order_acquire)); }
+    std::uint64_t next_lsn() const noexcept { return m_next_lsn.load(std::memory_order_acquire); }
 
+    std::size_t buffer_capacity() const noexcept { return m_buffer_capacity; }
     DurabilityMode get_durability_mode() const { return m_mode; }
     void set_durability_mode(DurabilityMode mode) { m_mode = mode; }
 
@@ -102,6 +115,8 @@ private:
     std::string m_wal_directory;
     DurabilityMode m_mode;
     std::uint64_t m_max_segment_size;
+    std::size_t m_buffer_capacity{BUFFER_CAPACITY};
+    std::size_t m_normal_flush_bytes{NORMAL_FLUSH_BYTES};
 
     std::atomic<std::uint64_t> m_next_lsn{1};
     std::atomic<std::uint64_t> m_flushed_lsn{0};

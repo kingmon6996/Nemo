@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/core/config.hpp"
 #include "nemo/storage/buffer_pool.hpp"
 #include "nemo/storage/disk_manager.hpp"

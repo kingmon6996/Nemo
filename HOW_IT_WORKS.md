@@ -1011,3 +1011,31 @@ MSVC:       /arch:AVX2    → enables AVX2 path
 ```
 
 The scalar path compiles and produces correct results on any target.
+
+---
+
+## v0.2.5+ Engine Enhancements (Memory Safety, Compaction & Dynamic Concurrency)
+
+### Server-Safe RAM Cap & Write Buffer
+- Auto buffer pool sizing computes `clamp(available_ram / 4, 32 MB, 512 MB)` so embedded server deployments stay protected against memory pressure. Explicit `buffer_pool_mb` overrides allow `[32 MB, 8 GB]`.
+- WAL write buffer (`write_buffer_mb`) auto-sizes to `[4 MB, 16 MB]` (override up to `128 MB`), scaling `Normal` mode flush threshold to `clamp(capacity / 8, 256 KB, 2 MB)`.
+- `BufferPool` tracks dirty frames atomically (`dirty_frame_count()`) and supports high-water background flushing (`flush_dirty_if_above(0.75, 0.50)`).
+
+### 16-Shard Page Table & Batched WAL-Before-Data Flush
+- `BufferPool` partitions page lookups across 16 `PageTableShard` buckets with a separate `m_free_list_mutex`.
+- `BufferPool::flush_all()` sorts dirty frames by `FrameID` for deadlock-free locking and flushes in 128-page two-phase batches: buffered `PageWrite` append → single `flush_up_to_immediate(max_lsn)` → `write_page_data_only()`.
+- `Database::close()` skips redundant `persist_state()`, `flush_all()`, and `perform_checkpoint()` when a clean checkpoint already covers the current WAL LSN and `dirty_frames == 0`.
+
+### Connection-Driven Dynamic Multi-Writer Scaling
+- Manual `min_workers` / `max_workers` inputs were removed completely.
+- `WorkerPool` starts with `1` idle worker and scales dynamically up to `max_connections` under load.
+- One-by-one `INSERT` streams in `Normal`/`Off` mode batch into 64-row / 128 KB `InsertBatchAutoCommit = 18` records with dynamic worker dispatch and synchronous fallback, while draining before reads/DML/txns/checkpoints to guarantee cross-connection read-your-own-writes consistency.
+
+### Compact Zigzag Integer Encoding & True `VACUUM` Compaction
+- Compact records pack `SmallInt`, `Integer`, and `BigInt` via zigzag LEB128 varints (`FLAG_COMPACT_INTS = 1 << 6`) alongside 4-byte slots, 6-byte headers, and varint string/blob lengths, remaining backward compatible with legacy non-varint and `40 B` records.
+- SQL `VACUUM` executes `state_storage::vacuum_database()`: repacks live rows tightly across contiguous pages using exact `TablePage` layout (`PageHeader::SIZE`), rebuilds secondary indexes on non-`paged_only` tables, relocates high table/metadata/catalog pages and free-page bitmap into lowest free slots, truncates `data.nm`, and evicts truncated frames from `BufferPool`.
+
+### Sparse PK Page Index, Atomic `COUNT(*)` & Fast `executemany()`
+- `TableData::total_rows` uses `AtomicSizeT` for lock-free `O(1)` unfiltered `SELECT COUNT(*)` outside transactions.
+- `paged_only` tables build a lazy monotonic sparse PK page-range index (`lookup_paged_pk_row()`, `scan_paged_pk_between()`) invalidated via `data_version`, accelerating `WHERE id = N` (including `0`) and `WHERE id BETWEEN lo AND hi`.
+- `executemany()` uses exact-type CPython `fast_py_to_value()`, 16K-row slabbed GIL-released batching, and stack-buffered varint encoding.

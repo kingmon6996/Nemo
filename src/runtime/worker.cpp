@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/runtime/worker.hpp"
 #include "nemo/runtime/worker_pool.hpp"
 #include <iostream>

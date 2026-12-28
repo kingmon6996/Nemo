@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/storage/record_deserializer.hpp"
 #include "nemo/storage/record_header.hpp"
 #include "nemo/storage/record_serializer.hpp"

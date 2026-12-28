@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_SRC_API_FUNCTION_REGISTRY_HPP
 #define NEMO_SRC_API_FUNCTION_REGISTRY_HPP
 
@@ -46,9 +49,7 @@ inline std::string to_upper(std::string_view s) {
     return res;
 }
 
-// =============================================================================
 // JSON / JSONB PATH EXTRACTION UTILITIES
-// =============================================================================
 
 inline std::string extract_json_path(std::string_view json, std::string_view path) {
     if (path.starts_with("$.")) path.remove_prefix(2);
@@ -302,9 +303,7 @@ inline std::vector<std::uint8_t> base64_decode(std::string_view const& encoded_s
     return ret;
 }
 
-// =============================================================================
 // CENTRALIZED FUNCTION REGISTRY EVALUATION
-// =============================================================================
 
 class FunctionRegistry {
 public:
@@ -315,9 +314,7 @@ public:
     ) {
         std::string func = to_lower(trim(raw_func_name));
 
-        // ---------------------------------------------------------------------
         // 1. SEQUENCE FUNCTIONS
-        // ---------------------------------------------------------------------
         if (func == "nextval") {
             if (args.empty() || !db_state) return types::Value();
             std::string seq_name = args[0].to_string();
@@ -342,9 +339,7 @@ public:
             return types::Value(seq->current_val);
         }
 
-        // ---------------------------------------------------------------------
         // 2. JSON & JSONB EXTRACTION FUNCTIONS
-        // ---------------------------------------------------------------------
         if (func == "json_extract" || func == "json_value" || func == "json_get" || func == "jsonb_extract" || func == "jsonb_value") {
             if (args.size() < 2) return types::Value();
             std::string json_doc = args[0].to_string();
@@ -537,9 +532,7 @@ public:
             return types::Value(s, types::TypeID::Text);
         }
 
-        // ---------------------------------------------------------------------
         // 3. ARRAY FUNCTIONS
-        // ---------------------------------------------------------------------
         if (func == "array_length" || func == "array_cardinality") {
             if (args.empty() || args[0].is_null()) return types::Value();
             auto elems = parse_array_elements(args[0].to_string());
@@ -779,9 +772,7 @@ public:
             return types::Value(args[0].to_string(), types::TypeID::JSON);
         }
 
-        // ---------------------------------------------------------------------
         // 4. DICT FUNCTIONS
-        // ---------------------------------------------------------------------
         if (func == "dict_get") {
             if (args.size() < 2) return types::Value();
             auto entries = parse_dict_entries(args[0].to_string());
@@ -871,9 +862,7 @@ public:
             return types::Value(args[0].to_string(), types::TypeID::DICT);
         }
 
-        // ---------------------------------------------------------------------
         // 5. STRING FUNCTIONS
-        // ---------------------------------------------------------------------
         if (func == "upper") {
             if (args.empty() || args[0].is_null()) return types::Value();
             return types::Value(to_upper(args[0].to_string()), types::TypeID::Text);
@@ -1015,9 +1004,7 @@ public:
             return types::Value(func == "lpad" ? (padding + s) : (s + padding), types::TypeID::Text);
         }
 
-        // ---------------------------------------------------------------------
         // 6. NUMERIC FUNCTIONS
-        // ---------------------------------------------------------------------
         if (func == "round") {
             if (args.empty() || args[0].is_null()) return types::Value(0.0);
             double v = std::stod(args[0].to_string());
@@ -1095,9 +1082,7 @@ public:
             return all_int ? types::Value(static_cast<std::int64_t>(min_v)) : types::Value(min_v);
         }
 
-        // ---------------------------------------------------------------------
         // 7. NULL HANDLING & CASTING
-        // ---------------------------------------------------------------------
         if (func == "coalesce" || func == "ifnull") {
             for (const auto& a : args) {
                 if (!a.is_null()) return a;
@@ -1153,9 +1138,7 @@ public:
             return *cast_res;
         }
 
-        // ---------------------------------------------------------------------
         // 7.5 RANGE FUNCTIONS
-        // ---------------------------------------------------------------------
         if (func == "range") {
             if (args.size() < 2) return types::Value("[0, 0)", types::TypeID::Text);
             return types::Value("[" + args[0].to_string() + ", " + args[1].to_string() + ")", types::TypeID::Text);
@@ -1201,9 +1184,7 @@ public:
             return types::Value(false);
         }
 
-        // ---------------------------------------------------------------------
         // 8. TEMPORAL FUNCTIONS
-        // ---------------------------------------------------------------------
         if (func == "current_date") {
             auto now = std::chrono::system_clock::now();
             auto time_t = std::chrono::system_clock::to_time_t(now);
@@ -1271,9 +1252,7 @@ public:
             return types::Value(static_cast<std::int64_t>(0));
         }
 
-        // ---------------------------------------------------------------------
         // 9. BINARY & UUID FUNCTIONS
-        // ---------------------------------------------------------------------
         if (func == "hex_encode") {
             if (args.empty()) return types::Value("", types::TypeID::Text);
             std::string s = args[0].to_string();
@@ -1322,9 +1301,7 @@ public:
             return types::Value(args[0].to_string(), types::TypeID::UUID);
         }
 
-        // ---------------------------------------------------------------------
         // 10. BIT STRING FUNCTIONS
-        // ---------------------------------------------------------------------
         if (func == "bit_length") {
             if (args.empty()) return types::Value(static_cast<std::int64_t>(0));
             return types::Value(static_cast<std::int64_t>(args[0].to_string().size()));
@@ -1371,9 +1348,7 @@ public:
             return types::Value(res, types::TypeID::Bit);
         }
 
-        // ---------------------------------------------------------------------
         // 11. NETWORK FUNCTIONS
-        // ---------------------------------------------------------------------
         if (func == "host" || func == "is_ipv4" || func == "is_ipv6") {
             if (args.empty()) return types::Value();
             std::string ip = args[0].to_string();

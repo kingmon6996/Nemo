@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/index/bplus_tree.hpp"
 #include "nemo/index/bplus_tree_leaf.hpp"
 #include "nemo/index/bplus_tree_internal.hpp"

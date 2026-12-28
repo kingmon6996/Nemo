@@ -167,10 +167,6 @@ class SyncConnection:
         if hasattr(self._native, "checkpoint"):
             self._native.checkpoint()
 
-    def commit(self):
-        if hasattr(self._native, "commit"):
-            self._native.commit()
-
     def executemany(self, sql: str, parameters_list: Sequence[Sequence[object]]):
         if self._has_logging:
             with QueryContext("EXECUTEMANY", sql, [], self._id):
@@ -216,9 +212,6 @@ class SyncConnection:
     def extract_columnar(self, table: str, columns: Optional[Sequence[str]] = None, limit: int = 0) -> dict[str, list]:
         if hasattr(self._native, "extract_columnar"):
             return self._native.extract_columnar(table, columns, limit)
-        cols_str = ", ".join(columns) if columns else "*"
-        limit_str = f" LIMIT {limit}" if limit > 0 else ""
-        res = self.execute(f"SELECT {cols_str} FROM {table}{limit_str}").fetchall()
         return {}
 
     def extract(self, table: str, columns: Optional[Sequence[str]] = None, where: Optional[str] = None, order_by: Optional[str] = None, limit: Optional[int] = None) -> list[tuple]:

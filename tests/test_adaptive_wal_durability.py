@@ -1,3 +1,6 @@
+# Copyright 2026 Pravanjan Roy (kingmon6996)
+# SPDX-License-Identifier: Apache-2.0
+
 import os
 import shutil
 import tempfile
@@ -35,16 +38,19 @@ def test_adaptive_worker_defaults_and_validation(tmp_path, monkeypatch):
     try:
         stats = db._db.statistics()
         assert stats["worker_count"] == 1
-        assert stats["min_workers"] == 1
-        assert stats["max_workers"] == 4
+        assert stats["max_connections"] == 16
+        assert "min_workers" not in stats
+        assert "max_workers" not in stats
+        assert "buffer_pool_bytes" in stats
+        assert "write_buffer_bytes" in stats
+        assert "dirty_frames" in stats
     finally:
         db.close()
 
     db2 = nemo.connect(
         "adaptive_custom",
         buffer_pool_mb=32,
-        min_workers=1,
-        max_workers=3,
+        write_buffer_mb=4,
         min_connections=1,
         max_connections=6,
         durability="normal",
@@ -52,21 +58,25 @@ def test_adaptive_worker_defaults_and_validation(tmp_path, monkeypatch):
     try:
         stats2 = db2._db.statistics()
         assert stats2["worker_count"] == 1
-        assert stats2["min_workers"] == 1
-        assert stats2["max_workers"] == 3
+        assert stats2["max_connections"] == 6
     finally:
         db2.close()
 
     with pytest.raises(ValueError):
         nemo.connect("bad_dur", durability="bogus")
     with pytest.raises(ValueError):
-        nemo.connect("bad_min_w", min_workers=0)
-    with pytest.raises(ValueError):
-        nemo.connect("bad_max_w", min_workers=3, max_workers=2)
-    with pytest.raises(ValueError):
         nemo.connect("bad_min_c", min_connections=0)
     with pytest.raises(ValueError):
         nemo.connect("bad_max_c", min_connections=4, max_connections=2)
+    with pytest.raises(ValueError):
+        nemo.connect("bad_bp", buffer_pool_mb=0)
+    with pytest.raises(ValueError):
+        nemo.connect("bad_wb", write_buffer_mb=0)
+    # min_workers / max_workers inputs were completely removed.
+    with pytest.raises(TypeError):
+        nemo.connect("removed_min_w", min_workers=1)
+    with pytest.raises(TypeError):
+        nemo.connect("removed_max_w", max_workers=4)
 
 
 def test_wal_checkpoint_truncates_active_segment_and_vacuum_preserves_data(tmp_path, monkeypatch):
@@ -129,7 +139,12 @@ def test_prepared_statement_schema_invalidation_and_single_vs_multi_writer(tmp_p
     sql_insert = "INSERT INTO bench (id, worker_id, msg) VALUES (?, ?, ?);"
 
     def run_case(name: str, workers: int) -> float:
-        db = nemo.connect(name, buffer_pool_mb=32, max_workers=workers, durability="normal")
+        db = nemo.connect(
+            name,
+            buffer_pool_mb=32,
+            max_connections=max(workers, 2),
+            durability="normal",
+        )
         with db.connect_sync() as conn:
             conn.execute(sql_create)
 
@@ -169,3 +184,41 @@ def test_prepared_statement_schema_invalidation_and_single_vs_multi_writer(tmp_p
     rps_5w = run_case("parity_5w", 5)
     assert rps_1w > 1000.0
     assert rps_5w > 1000.0
+
+
+def test_cross_connection_visibility_for_dynamic_write_batches(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    db = nemo.connect("dyn_vis", buffer_pool_mb=32, max_connections=8, durability="normal")
+    try:
+        with db.connect_sync() as c_init:
+            c_init.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);")
+
+        c_writer = db.connect_sync()
+        c_reader = db.connect_sync()
+        try:
+            stmt = c_writer.prepare("INSERT INTO items (id, name) VALUES (?, ?);")
+            # Fewer than batch size (64): must still be immediately visible to c_reader.
+            for i in range(1, 16):
+                stmt.execute((i, f"item_{i}"))
+            assert c_reader.execute("SELECT COUNT(*) FROM items;").fetchone()[0] == 15
+
+            # Larger than multiple batches: triggers dynamic worker dispatch + clean drain.
+            for i in range(16, 2001):
+                stmt.execute((i, f"item_{i}"))
+            assert c_reader.execute("SELECT COUNT(*) FROM items;").fetchone()[0] == 2000
+        finally:
+            c_writer.close()
+            c_reader.close()
+
+        db.flush()
+        db.checkpoint()
+    finally:
+        db.close()
+
+    # Reopen and confirm InsertBatchAutoCommit WAL replay preserved all 2,000 rows.
+    db2 = nemo.connect("dyn_vis", buffer_pool_mb=32, durability="normal")
+    try:
+        with db2.connect_sync() as c:
+            assert c.execute("SELECT COUNT(*) FROM items;").fetchone()[0] == 2000
+    finally:
+        db2.close()

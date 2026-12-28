@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/catalog/catalog.hpp"
 #include "nemo/catalog/catalog_serializer.hpp"
 #include "nemo/storage/table_heap.hpp"

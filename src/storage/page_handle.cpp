@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/storage/page_handle.hpp"
 #include "nemo/storage/buffer_pool.hpp"
 #include <cassert>
@@ -39,7 +42,7 @@ Page& PageHandle::get_mut() {
 
 void PageHandle::mark_dirty() {
     if (m_frame && m_pool) {
-        m_frame->set_dirty(true);
+        m_pool->mark_dirty(m_frame->id());
     }
 }
 

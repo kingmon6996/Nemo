@@ -1,3 +1,6 @@
+# Copyright 2026 Pravanjan Roy (kingmon6996)
+# SPDX-License-Identifier: Apache-2.0
+
 """
 Phase 5 — Safe Concurrency validation
 Final regression suite for the completed concurrency work:
@@ -33,9 +36,7 @@ except ImportError:
     pytest.skip("nemo not installed – run after build", allow_module_level=True)
 
 
-# ---------------------------------------------------------------------------
 # Test 1: advisory lock file (.nemo/<name>/lock) is created on open
-# ---------------------------------------------------------------------------
 
 def test_lock_file_created_on_open():
     name = "p5_lockfile"
@@ -49,9 +50,7 @@ def test_lock_file_created_on_open():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 2: lock file is removed after close()
-# ---------------------------------------------------------------------------
 
 def test_lock_file_removed_on_close():
     name = "p5_lockclose"
@@ -65,9 +64,7 @@ def test_lock_file_removed_on_close():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 3: concurrent reads from multiple connections — no deadlock
-# ---------------------------------------------------------------------------
 
 def test_concurrent_reads_no_deadlock():
     name = "p5_concread"
@@ -100,9 +97,7 @@ def test_concurrent_reads_no_deadlock():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 4: concurrent inserts from multiple connections — no data loss, no crash
-# ---------------------------------------------------------------------------
 
 def test_concurrent_inserts_no_crash():
     name = "p5_concwrite"
@@ -142,9 +137,7 @@ def test_concurrent_inserts_no_crash():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 5: Read-Committed — rollback hides rows from other readers
-# ---------------------------------------------------------------------------
 
 def test_read_committed_rollback_invisible():
     name = "p5_rcrollback"
@@ -183,9 +176,7 @@ def test_read_committed_rollback_invisible():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 6: Read-Committed — commit makes rows visible immediately
-# ---------------------------------------------------------------------------
 
 def test_read_committed_commit_visible():
     name = "p5_rccommit"
@@ -212,9 +203,7 @@ def test_read_committed_commit_visible():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 7: mixed readers and writers simultaneously — no errors
-# ---------------------------------------------------------------------------
 
 def test_mixed_readers_writers():
     name = "p5_mixed"
@@ -260,9 +249,7 @@ def test_mixed_readers_writers():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 8: auto-commit inserts are immediately visible
-# ---------------------------------------------------------------------------
 
 def test_autocommit_rows_visible():
     name = "p5_autocommit"
@@ -284,9 +271,7 @@ def test_autocommit_rows_visible():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 9: data persists across close+reopen without uncommitted rows
-# ---------------------------------------------------------------------------
 
 def test_no_uncommitted_rows_persisted():
     name = "p5_persist"
@@ -318,9 +303,7 @@ def test_no_uncommitted_rows_persisted():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 10: lock file contains PID of the opening process
-# ---------------------------------------------------------------------------
 
 def test_lock_file_contains_pid():
     name = "p5_lockpid"

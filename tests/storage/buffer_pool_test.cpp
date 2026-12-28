@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/core/config.hpp"
 #include "nemo/core/constants.hpp"
 #include "nemo/storage/buffer_pool.hpp"
@@ -16,19 +19,38 @@
 namespace {
 
 TEST(BufferPoolConfigTest, AppliesAutomaticBudgetAndClampsByteOverrides) {
+    using nemo::core::BUFFER_POOL_AUTO_MAX_BYTES;
     using nemo::core::BUFFER_POOL_MAX_BYTES;
     using nemo::core::BUFFER_POOL_MIN_BYTES;
+    using nemo::core::WRITE_BUFFER_AUTO_MAX_BYTES;
+    using nemo::core::WRITE_BUFFER_MIN_BYTES;
     using nemo::core::clamp_buffer_pool_bytes;
+    using nemo::core::compute_write_buffer_bytes;
 
+    // Auto-detect: 1/4 of available RAM, floored at 32 MB, capped at 512 MB.
     EXPECT_EQ(clamp_buffer_pool_bytes(0, 512ULL * 1024 * 1024),
               128ULL * 1024 * 1024);
+    EXPECT_EQ(clamp_buffer_pool_bytes(0, 32ULL * 1024 * 1024 * 1024),
+              BUFFER_POOL_AUTO_MAX_BYTES);
+    EXPECT_EQ(clamp_buffer_pool_bytes(0, 0), BUFFER_POOL_MIN_BYTES);
+
+    // Explicit overrides may exceed the 512 MB auto cap (up to 8 GB ceiling).
     EXPECT_EQ(clamp_buffer_pool_bytes(1, 512ULL * 1024 * 1024),
               BUFFER_POOL_MIN_BYTES);
     EXPECT_EQ(clamp_buffer_pool_bytes(64ULL * 1024 * 1024, 0),
               64ULL * 1024 * 1024);
+    EXPECT_EQ(clamp_buffer_pool_bytes(1024ULL * 1024 * 1024, 32ULL * 1024 * 1024 * 1024),
+              1024ULL * 1024 * 1024);
     EXPECT_EQ(clamp_buffer_pool_bytes(BUFFER_POOL_MAX_BYTES + 1, 0),
               BUFFER_POOL_MAX_BYTES);
-    EXPECT_EQ(clamp_buffer_pool_bytes(0, 0), BUFFER_POOL_MIN_BYTES);
+
+    // Write-buffer bounds.
+    EXPECT_EQ(compute_write_buffer_bytes(0, 32ULL * 1024 * 1024),
+              WRITE_BUFFER_MIN_BYTES);
+    EXPECT_EQ(compute_write_buffer_bytes(0, 512ULL * 1024 * 1024),
+              WRITE_BUFFER_AUTO_MAX_BYTES);
+    EXPECT_EQ(compute_write_buffer_bytes(32ULL * 1024 * 1024, 512ULL * 1024 * 1024),
+              32ULL * 1024 * 1024);
 }
 
 class BufferPoolTest : public ::testing::Test {

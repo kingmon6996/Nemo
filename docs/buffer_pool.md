@@ -9,21 +9,24 @@ The Nemo buffer pool is an in-process page cache that sits between the query eng
 ```python
 import nemo
 
-# Auto-detect: 1/4 of available system RAM, clamped to [32 MB, 8 GB]
+# Auto-detect: 1/4 of available system RAM, capped to [32 MB, 512 MB] for server safety
 db = nemo.connect("mydb")
 
-# Pin the buffer pool at exactly 512 MB
-db = nemo.connect("mydb", buffer_pool_mb=512)
+# Explicit override: pinned at 640 MB with a 24 MB WAL write buffer
+db = nemo.connect("mydb", buffer_pool_mb=640, write_buffer_mb=24)
 ```
 
 | Parameter | Type | Behaviour |
 |:---|:---|:---|
-| *(omitted)* | auto | 1/4 of available RAM, clamped 32 MB – 8 GB |
-| `buffer_pool_mb=N` | `int` | Exactly N MB, clamped to [32 MB, 8 GB] |
+| `buffer_pool_mb` *(omitted)* | auto | 1/4 of available RAM, clamped `[32 MB, 512 MB]` |
+| `buffer_pool_mb=N` | `int` | Exactly N MB, clamped to `[32 MB, 8 GB]` |
+| `write_buffer_mb` *(omitted)* | auto | Bounded write buffer in `[4 MB, 16 MB]` |
+| `write_buffer_mb=N` | `int` | Explicit write buffer size, up to `128 MB` |
 
 > [!NOTE]
 > "Available RAM" means free physical memory at open time, **not** total installed RAM.
-> On a 16 GB machine with 8 GB free, the auto-detected pool is 2 GB.
+> Auto-sizing caps at **512 MB** by default so Nemo never overwhelms shared servers; pass `buffer_pool_mb=N` to override explicitly.
+> The page table is sharded across **16 stripes** (`PageTableShard`) with a dedicated free-list mutex to reduce contention under concurrent readers and writers.
 
 ---
 
@@ -81,24 +84,30 @@ handling remains a Phase 3 gap.
 
 ---
 
-## Flush & Checkpoint
+## Flush, Checkpoint & `VACUUM`
 
 ```python
-db.flush()       # flush all dirty buffer-pool pages to data.nm
-db.checkpoint()  # alias for flush() until Phase 3 wires WAL checkpointing
+db.flush()       # two-phase 128-page batched flush (WAL-before-data via flush_up_to_immediate)
+db.checkpoint()  # fuzzy checkpoint, WAL rotation/truncation, updates master.nm
 ```
 
-Both are also called automatically in `db.close()` and `__exit__`.
+Both are called automatically in `db.close()` unless a clean checkpoint already covers the latest WAL LSN and zero frames are dirty. SQL `VACUUM` repacks live rows across sparse pages, relocates high pages low, rebuilds secondary indexes, and truncates `data.nm`.
 
 ---
 
 ## Statistics
 
 ```python
-stats = db.statistics()
-print(stats.buffer_hits)    # pages served from RAM
-print(stats.buffer_misses)  # pages read from disk
-print(stats.buffer_pool_frames)  # allocated page frames
+stats = db._db.statistics()
+print(stats["buffer_hits"])         # pages served from RAM
+print(stats["buffer_misses"])       # pages read from disk
+print(stats["buffer_pool_frames"])  # allocated page frames
+print(stats["buffer_pool_bytes"])   # total pool memory in bytes
+print(stats["write_buffer_bytes"])  # WAL write buffer capacity in bytes
+print(stats["dirty_frames"])        # current dirty frame count (atomic)
+print(stats["worker_count"])        # live dynamic workers (starts at 1)
+print(stats["max_connections"])     # configured connection cap
+print(stats["pending_write_batches"]) # queued async micro-batches
 ```
 
 Hit ratio = `hits / (hits + misses)`. A well-warmed pool should exceed 95% on OLTP workloads.

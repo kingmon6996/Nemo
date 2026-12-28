@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_TYPES_TYPE_HASHER_HPP
 #define NEMO_TYPES_TYPE_HASHER_HPP
 

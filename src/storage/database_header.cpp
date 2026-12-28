@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/storage/database_header.hpp"
 #include "nemo/storage/serialization.hpp"
 #include <cstring>
@@ -45,7 +48,7 @@ void DatabaseHeader::deserialize(std::span<const std::byte> buffer) noexcept {
     next_page_id = PageID(read_u64_le(buffer, 56));
     flags = read_u64_le(buffer, 64);
     checksum = read_u32_le(buffer, 72);
-    // Phase 1: read checkpoint_lsn if buffer is large enough (graceful compat)
+    // read checkpoint_lsn if buffer is large enough (graceful compat)
     checkpoint_lsn = (buffer.size() >= 84) ? read_u64_le(buffer, 76) : 0;
     metadata_root_page = buffer.size() >= 92 ? PageID(read_u64_le(buffer, 84)) : PageID(0);
 }

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright 2026 Pravanjan Roy (kingmon6996)
+# SPDX-License-Identifier: Apache-2.0
+
 set -e
 echo "Running ASan/UBSan build for Nemo..."
 cmake -B build_asan -DCMAKE_BUILD_TYPE=Debug -DNEMO_ENABLE_ASAN=ON -DNEMO_ENABLE_UBSAN=ON

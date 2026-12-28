@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_API_DATABASE_HPP
 #define NEMO_API_DATABASE_HPP
 
@@ -17,13 +20,14 @@ namespace api {
 struct DatabaseConfig {
     // Buffer pool size in bytes.
     // 0 (default) means auto-detect: 1/4 of available system RAM,
-    // clamped to [32 MB, 8 GB].
-    // Set to N * 1024 * 1024 to fix at N MB.
+    // clamped to [32 MB, 512 MB] to avoid pressuring shared servers.
+    // Explicit nonzero values override the 512 MB auto cap (clamped to [32 MB, 8 GB]).
     std::size_t buffer_pool_size{0};
-    // Elastic demand-driven worker pool bounds (never sized by CPU count).
-    // Starts at min_workers (default 1) and scales up to max_workers on load.
-    std::size_t min_workers{1};
-    std::size_t max_workers{4};
+    // Bounded in-RAM WAL write buffer size in bytes (double-buffered).
+    // 0 (default) means auto: clamp(buffer_pool_size / 16, 4 MB, 16 MB).
+    std::size_t write_buffer_size{0};
+    // Connection-driven concurrency bounds. Dynamic workers scale strictly from
+    // connections and incoming request pressure (never user min/max writer inputs).
     std::size_t min_connections{1};
     std::size_t connection_pool_size{16};
     // WAL durability mode: "full" (default strict ACID), "normal" (group commit), or "off".
@@ -32,16 +36,19 @@ struct DatabaseConfig {
 
 struct DatabaseStatistics {
     std::size_t active_connections{0};
+    std::size_t max_connections{0};
     std::size_t active_transactions{0};
     std::size_t active_queries{0};
     std::size_t worker_count{0};
-    std::size_t min_workers{1};
-    std::size_t max_workers{0};
     std::size_t busy_workers{0};
     std::size_t queued_tasks{0};
+    std::size_t pending_write_batches{0};
     std::size_t buffer_hits{0};
     std::size_t buffer_misses{0};
     std::size_t buffer_pool_frames{0};
+    std::size_t buffer_pool_bytes{0};
+    std::size_t write_buffer_bytes{0};
+    std::size_t dirty_frames{0};
     bool        recovery_complete{false};   // Phase 4
 };
 

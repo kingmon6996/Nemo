@@ -75,11 +75,13 @@ Nemo stores database pages in uniform 4096-byte slotted blocks:
 ## Key Features
 
 - **Embedded & Serverless**: Zero configuration, no external daemon, and zero network latency. Operates on a local `.nemo/<name>/` folder — no path setup required.
-- **Configurable Buffer Pool**: 8 KB slotted-page cache with CLOCK eviction. Defaults to 1/4 of available RAM (auto-detected), clamped to [32 MB, 8 GB]. Override with `buffer_pool_mb=N`.
-- **Write-Ahead Log (WAL)**: Every commit flushes a log record to `wal/` before returning success. WAL segments roll at 16 MB. WAL-before-data rule guarantees crash durability.
+- **Server-Safe Configurable Buffer Pool**: 8 KB slotted-page cache with CLOCK eviction and a 16-shard page table. Auto-sizes to 1/4 of available RAM clamped to **[32 MB, 512 MB]** so servers avoid OOM spikes; explicit `buffer_pool_mb=N` overrides allow **[32 MB, 8 GB]**. Bounded `write_buffer_mb` defaults to `[4 MB, 16 MB]` (override up to `128 MB`).
+- **Connection-Driven Dynamic Workers**: Starts with **1 idle worker** and scales dynamically from `max_connections` and incoming write demand (including micro-batched async dispatch for single-connection `INSERT` streams) with **no** `min_workers` / `max_workers` inputs required.
+- **Write-Ahead Log (WAL) & Durability Modes**: Choose `durability="full"` (default, strict per-commit fsync), `"normal"` (adaptive micro-batch flush with `InsertAutoCommit = 17` / `InsertBatchAutoCommit = 18`), or `"off"` (manual flush). WAL segments rotate at 32 MB and truncate to `~0.000 MB` on clean checkpoint.
+- **Compact Storage & True `VACUUM` Compaction**: 4-byte packed slots, 6-byte compact record headers, LEB128 varint lengths, and zigzag varint integer encoding (`FLAG_COMPACT_INTS`). SQL `VACUUM` repacks live rows across sparse pages, relocates high pages low, rebuilds secondary indexes, and truncates `data.nm`.
 - **ARIES Crash Recovery**: On every open of an existing database, the ARIES three-phase pipeline (Analysis → Redo → Undo) replays committed changes and rolls back uncommitted ones. A fuzzy checkpoint writes `master.nm` to bound recovery time.
-- **Read-Committed Concurrency**: Per-table `shared_mutex` (readers share, writers exclusive) with per-row atomic visibility flags (committed/deleted bits). Uncommitted rows are invisible to all other connections until `COMMIT`. Process-level advisory lock file prevents accidental dual-process opens.
-- **B+ Tree Secondary Indexes**: `CREATE INDEX` and `CREATE UNIQUE INDEX` build an ordered `InMemoryIndex` (`std::map<Value, vector<row_idx>>`) over any column. Equality WHERE predicates (`WHERE col = val`) automatically bypass the linear scan and use the index for O(log N) point lookups. Indexes are updated on every INSERT and rebuilt after DELETE.
+- **Read-Committed Concurrency & Telemetry**: Per-table `shared_mutex` (readers share, writers exclusive), lock-free atomic `COUNT(*)`, per-row atomic visibility flags, process-level advisory lock file, and live `db._db.statistics()` telemetry (`buffer_pool_bytes`, `write_buffer_bytes`, `dirty_frames`, `worker_count`, `max_connections`, `pending_write_batches`).
+- **Indexes & Sparse PK Range Scans**: `CREATE INDEX` / `CREATE UNIQUE INDEX` build ordered secondary indexes for `O(log N)` equality lookups; `paged_only` tables maintain a lazy monotonic sparse PK page-range index accelerating `WHERE id = ?` and `WHERE id BETWEEN ? AND ?`.
 - **SIMD Column Decode**: `SUM`, `AVG`, `MIN`, and `MAX` aggregates decode column values into a contiguous `double[]` buffer and accumulate using AVX2 (4 doubles/cycle), SSE4.1 (2 doubles/cycle), or scalar fallback — selected transparently at build time.
 - **Dual Ingestion Paths**:
   - **Vectorized Bulk Streaming (`executemany`)**: Rapid streaming ingestion for massive batch workloads.
@@ -113,6 +115,21 @@ Nemo was benchmarked against SQLite 3 (configured with `PRAGMA journal_mode = WA
 | **Simultaneous Concurrency Lock Errors** | **0 Errors (100% Reliability)** | **4 Lock Collisions** | **Nemo: Zero Collisions** |
 | **Atomic Bulk Popping (FIFO + LIFO)** | **2,667,087 pops/s** | **4,354,604 pops/s** | **Ultra-low latency queues** |
 | **Final Database Disk Space** | **0.00 B (Clean)** | **9.44 MB** | **Instant Clean Reclamation** |
+
+### Recent v0.2.5 Engine Verification (500K Rows, `durability="normal"` vs SQLite `WAL / NORMAL`)
+
+Measured on Windows, Python 3.14.11, auto buffer pool (`512 MB` cap / `16 MB` write buffer), 5-column table (`id INT PRIMARY KEY, user_id INT, amount DOUBLE, status INT, name TEXT`):
+
+| Metric | Nemo 0.2.5 (Post-Phase 4) | SQLite 3.50.4 (`WAL / NORMAL`) |
+| :--- | :--- | :--- |
+| **`executemany()` (500K rows, 10K chunks)** | **532,667 rows/s (0.94s)** | **283,134 rows/s (1.77s)** |
+| **500 Primary Key Lookups (`WHERE id = k`)** | **46.2 ms** | **42.2 ms** |
+| **50 Range Scans (`WHERE id BETWEEN ...`)** | **9.6 ms** | **15.7 ms** |
+| **1,000 `SELECT COUNT(*)`** | **23.7 ms (0.024 ms each)** | — |
+| **Batched `db.flush()` on 500K rows** | **0.89s** | — |
+| **Checkpoint (`db.checkpoint()`)** | **0.09s (WAL 0.000 MB)** | — |
+| **500K Data File (`data.nm`)** | **17.52 MB** (zigzag varint) | — |
+| **200K → 100K after 50% delete + `VACUUM`** | **3.49 MB in 0.68s** | **4.45 MB in 0.95s** |
 
 *For deep architectural details on how Nemo achieves these metrics, read the [Engine Architecture & How It Works Guide](HOW_IT_WORKS.md).*
 
@@ -291,7 +308,7 @@ All technical documentation is organized in the [`docs/`](docs/) directory and r
 - [Asynchronous Python Connector](docs/asyncconnector.md): Full reference for `asyncio` execution, async cursors, and event loop integration.
 - [Transactions & Concurrency Guide](docs/transactions.md): MVCC snapshot isolation, transaction patterns, autocommit modes, and concurrency benchmarks.
 - [Logging, Diagnostics & Error Hierarchy](docs/logging.md): Query logging configuration, slow query thresholds, parameter masking, and exception trees.
-- [Nemo Python Examples Suite (50 Standalone Scripts)](example/README.md): Master collection of 50 runnable, self-contained examples covering every operational aspect, datatype, SQL function, and concurrency pattern.
+- [Nemo Python Examples Suite (63 Standalone Scripts)](example/README.md): Master collection of 63 runnable, self-contained examples covering every operational aspect, datatype, SQL function, RAM/VACUUM tuning, and concurrency pattern.
 - [Peak Performance & Concurrency Benchmarks](benchmarks/README.md): Reproducible benchmark suite comparing Nemo with SQLite across 18 key metrics.
 
 ---

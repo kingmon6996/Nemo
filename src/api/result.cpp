@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/api/result.hpp"
 #include "nemo/api/row.hpp"
 #include "api_internal.hpp"

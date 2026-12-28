@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_WAL_LOG_RECORD_TYPE_HPP
 #define NEMO_WAL_LOG_RECORD_TYPE_HPP
 
@@ -23,6 +26,7 @@ enum class LogRecordType : std::uint8_t {
     DDL = 15,
     TablePageImage = 16,
     InsertAutoCommit = 17,
+    InsertBatchAutoCommit = 18,
     
     // Checkpointing
     CheckpointBegin = 20,

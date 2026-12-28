@@ -16,9 +16,7 @@ import sys
 import shutil
 import pytest
 
-# ---------------------------------------------------------------------------
 # Helpers
-# ---------------------------------------------------------------------------
 
 def _db_root(cwd: str, name: str) -> str:
     return os.path.join(cwd, ".nemo", name)
@@ -37,7 +35,6 @@ def _wal_files(cwd: str, name: str) -> list:
         return []
     return [f for f in os.listdir(wal) if os.path.isfile(os.path.join(wal, f))]
 
-# ---------------------------------------------------------------------------
 
 def test_wal_dir_exists_after_connect():
     """wal/ directory must exist right after connect (created by Phase 1 layout)."""
@@ -179,9 +176,7 @@ def test_multiple_wal_flushes_monotonic():
         _cleanup(cwd, name)
 
 
-# ---------------------------------------------------------------------------
 # Main
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     print("=" * 60)

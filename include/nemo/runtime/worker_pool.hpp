@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_RUNTIME_WORKER_POOL_HPP
 #define NEMO_RUNTIME_WORKER_POOL_HPP
 
@@ -41,11 +44,12 @@ public:
     // Current live worker count (scales between min_workers and max_workers)
     std::size_t size() const;
     std::size_t min_workers() const noexcept { return m_min_workers; }
-    std::size_t max_workers() const noexcept { return m_max_workers; }
+    std::size_t max_workers() const;
     std::size_t active_workers() const;
     std::size_t queued_tasks() const;
 
     void set_idle_timeout(std::chrono::milliseconds timeout);
+    void set_max_workers(std::size_t max_workers);
     
     // For workers to pull tasks
     bool wait_for_task(QueryTask& out_task, std::uint32_t worker_id);

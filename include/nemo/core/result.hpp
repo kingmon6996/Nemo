@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_CORE_RESULT_HPP
 #define NEMO_CORE_RESULT_HPP
 

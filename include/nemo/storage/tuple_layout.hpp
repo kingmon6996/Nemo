@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_STORAGE_TUPLE_LAYOUT_HPP
 #define NEMO_STORAGE_TUPLE_LAYOUT_HPP
 

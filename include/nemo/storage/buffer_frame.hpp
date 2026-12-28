@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_STORAGE_BUFFER_FRAME_HPP
 #define NEMO_STORAGE_BUFFER_FRAME_HPP
 
@@ -30,6 +33,7 @@ public:
 
     bool is_dirty() const noexcept { return m_is_dirty.load(std::memory_order_acquire); }
     void set_dirty(bool dirty) noexcept { m_is_dirty.store(dirty, std::memory_order_release); }
+    bool exchange_dirty(bool dirty) noexcept { return m_is_dirty.exchange(dirty, std::memory_order_acq_rel); }
 
     std::uint32_t pin_count() const noexcept { return m_pin_count.load(std::memory_order_acquire); }
     

@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_CATALOG_CHECK_CONSTRAINT_HPP
 #define NEMO_CATALOG_CHECK_CONSTRAINT_HPP
 

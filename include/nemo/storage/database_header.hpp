@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_STORAGE_DATABASE_HEADER_HPP
 #define NEMO_STORAGE_DATABASE_HEADER_HPP
 
@@ -22,7 +25,7 @@ struct DatabaseHeader {
     PageID next_page_id;
     std::uint64_t flags;
     std::uint32_t checksum;
-    // Phase 1: WAL checkpoint LSN — the LSN of the last WAL record
+    // WAL checkpoint LSN — the LSN of the last WAL record
     // flushed to the main data file. Stored at bytes 76-83.
     std::uint64_t checkpoint_lsn{0};
 

@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/storage/disk_manager.hpp"
 #include "nemo/storage/checksum.hpp"
 #include "nemo/logging/logger.hpp"
@@ -291,6 +294,100 @@ Result<void> DiskManager::write_page_from_recovery(const Page& page) {
     return write_page_impl(page, false);
 }
 
+Result<std::uint64_t> DiskManager::append_page_image_raw(
+    Page& mutable_page, std::uint64_t offset, PageHeader& header) {
+    thread_local std::vector<std::byte> before;
+    before.assign(mutable_page.data().size(), std::byte{0});
+
+    auto current_size = m_file_manager.file_size();
+    if (!current_size) return Result<std::uint64_t>(current_size.error());
+    const auto page_end = offset + mutable_page.data().size();
+    if (page_end < offset) {
+        return Result<std::uint64_t>(Status::InvalidArgument);
+    }
+    if (page_end <= current_size.value()) {
+        auto read_result = m_file_manager.read(offset, before);
+        if (!read_result) return Result<std::uint64_t>(read_result.error());
+    } else if (offset < current_size.value()) {
+        return Result<std::uint64_t>(Status::Corruption);
+    } else if (mutable_page.id().value() != 0) {
+        PageHeader unallocated_header{};
+        unallocated_header.page_id = mutable_page.id();
+        unallocated_header.page_type = PageType::Invalid;
+        std::memcpy(before.data(), &unallocated_header, sizeof(PageHeader));
+        unallocated_header.checksum = calculate_checksum(before);
+        std::memcpy(before.data(), &unallocated_header, sizeof(PageHeader));
+    }
+
+    thread_local std::vector<std::uint8_t> payload;
+    payload.clear();
+    payload.reserve(12 + before.size() + mutable_page.data().size());
+    append_u64(payload, mutable_page.id().value());
+    append_u32(payload, static_cast<std::uint32_t>(mutable_page.data().size()));
+    append_page_bytes(payload, before);
+    append_page_bytes(payload, mutable_page.data());
+
+    const auto txn_id = m_wal_manager->current_transaction_id();
+    try {
+        // Append by span so thread_local payload retains its reserved capacity.
+        const wal::LSN lsn = m_wal_manager->append_raw(
+            txn_id,
+            wal::LogRecordType::PageWrite,
+            wal::LSN::invalid(),
+            std::span<const std::uint8_t>(payload.data(), payload.size()));
+        if (mutable_page.id().value() != 0) {
+            header.lsn = lsn.value();
+            header.checksum = 0;
+            mutable_page.write_header(header);
+        }
+        return lsn.value();
+    } catch (const std::exception& error) {
+        NEMO_LOG_ERROR(
+            "Storage", std::string("Failed to write page image to WAL: ") + error.what());
+        return Result<std::uint64_t>(Status::IOError);
+    }
+}
+
+Result<std::uint64_t> DiskManager::log_page_image_buffered(Page& page) {
+    std::lock_guard<std::recursive_mutex> write_lock(m_write_mutex);
+    if (!m_is_open) return Result<std::uint64_t>(Status::InvalidState);
+    if (page.data().size() != m_config.page_size()) {
+        return Result<std::uint64_t>(Status::InvalidArgument);
+    }
+    if (m_wal_manager == nullptr) return std::uint64_t{0};
+
+    auto offset_res = calculate_offset(page.id());
+    if (!offset_res) return Result<std::uint64_t>(offset_res.error());
+
+    PageHeader header{};
+    if (page.id().value() != 0) {
+        header = page.read_header();
+    }
+    return append_page_image_raw(page, offset_res.value(), header);
+}
+
+Result<void> DiskManager::write_page_data_only(const Page& page) {
+    std::lock_guard<std::recursive_mutex> write_lock(m_write_mutex);
+    if (!m_is_open) return Result<void>(Status::InvalidState);
+    if (page.data().size() != m_config.page_size()) {
+        return Result<void>(Status::InvalidArgument);
+    }
+
+    auto offset_res = calculate_offset(page.id());
+    if (!offset_res) return Result<void>(offset_res.error());
+
+    if (page.id().value() != 0) {
+        Page& mutable_page = const_cast<Page&>(page);
+        PageHeader header = page.read_header();
+        header.checksum = 0;
+        mutable_page.write_header(header);
+        header.checksum = calculate_checksum(page.data());
+        mutable_page.write_header(header);
+    }
+
+    return m_file_manager.write(offset_res.value(), page.data());
+}
+
 Result<void> DiskManager::write_page_impl(const Page& page, bool log_page_image) {
     std::lock_guard<std::recursive_mutex> write_lock(m_write_mutex);
     if (!m_is_open) return Result<void>(Status::InvalidState);
@@ -307,52 +404,15 @@ Result<void> DiskManager::write_page_impl(const Page& page, bool log_page_image)
         header = page.read_header();
     }
 
-    thread_local std::vector<std::byte> before;
-    before.assign(page.data().size(), std::byte{0});
     if (log_page_image && m_wal_manager != nullptr) {
-        auto current_size = m_file_manager.file_size();
-        if (!current_size) return Result<void>(current_size.error());
-        const auto page_end = offset_res.value() + page.data().size();
-        if (page_end < offset_res.value()) {
-            return Result<void>(Status::InvalidArgument);
-        }
-        if (page_end <= current_size.value()) {
-            auto read_result = m_file_manager.read(offset_res.value(), before);
-            if (!read_result) return read_result;
-        } else if (offset_res.value() < current_size.value()) {
-            return Result<void>(Status::Corruption);
-        } else if (page.id().value() != 0) {
-            PageHeader unallocated_header{};
-            unallocated_header.page_id = page.id();
-            unallocated_header.page_type = PageType::Invalid;
-            std::memcpy(before.data(), &unallocated_header, sizeof(PageHeader));
-            unallocated_header.checksum = calculate_checksum(before);
-            std::memcpy(before.data(), &unallocated_header, sizeof(PageHeader));
-        }
-
-        thread_local std::vector<std::uint8_t> payload;
-        payload.clear();
-        payload.reserve(12 + before.size() + page.data().size());
-        append_u64(payload, page.id().value());
-        append_u32(payload, static_cast<std::uint32_t>(page.data().size()));
-        append_page_bytes(payload, before);
-        append_page_bytes(payload, page.data());
-
-        const auto txn_id = m_wal_manager->current_transaction_id();
-        wal::LogRecord record(txn_id, wal::LogRecordType::PageWrite,
-                              wal::LSN::invalid(), std::move(payload));
-        wal::LSN lsn;
+        auto lsn_res = append_page_image_raw(mutable_page, offset_res.value(), header);
+        if (!lsn_res) return Result<void>(lsn_res.error());
         try {
-            lsn = m_wal_manager->append(record);
-            if (page.id().value() != 0) {
-                header.lsn = lsn.value();
-                header.checksum = 0;
-                mutable_page.write_header(header);
-            }
-            m_wal_manager->flush_up_to(lsn);
+            // Immediate WAL-before-data sync: never sleep GROUP_COMMIT_WINDOW per page.
+            m_wal_manager->flush_up_to_immediate(wal::LSN(lsn_res.value()));
         } catch (const std::exception& error) {
             NEMO_LOG_ERROR(
-                "Storage", std::string("Failed to write page image to WAL: ") + error.what());
+                "Storage", std::string("Failed to flush page image WAL: ") + error.what());
             return Result<void>(Status::IOError);
         }
     }
@@ -445,6 +505,14 @@ Result<void> DiskManager::deallocate_page(PageID page_id) {
     auto page_result = read_page(page_id);
     if (!page_result) return page_result.error();
     if (page_result.value().read_header().page_type == PageType::FreeSpace) {
+        return Result<void>(Status::InvalidArgument);
+    }
+    return m_free_page_manager.release(page_id);
+}
+
+Result<void> DiskManager::release_validated_page(PageID page_id) {
+    if (!m_is_open) return Result<void>(Status::InvalidState);
+    if (!page_id.is_valid() || page_id.value() == 0) {
         return Result<void>(Status::InvalidArgument);
     }
     return m_free_page_manager.release(page_id);
@@ -668,6 +736,101 @@ Result<void> DiskManager::persist_free_page_bitmap() {
         if (!write_result) return write_result;
     }
     return {};
+}
+
+std::vector<PageID> DiskManager::free_page_snapshot() const {
+    return m_free_page_manager.snapshot();
+}
+
+Result<void> DiskManager::restore_free_pages(std::vector<PageID> free_pages) {
+    std::lock_guard<std::mutex> alloc_lock(m_alloc_mutex);
+    if (!m_is_open) return Status::InvalidState;
+    return m_free_page_manager.restore(std::move(free_pages));
+}
+
+Result<void> DiskManager::relocate_free_page_bitmap_low() {
+    std::scoped_lock lock(m_write_mutex, m_alloc_mutex);
+    if (!m_is_open || m_db_header.free_page_root.value() == 0) {
+        return Result<void>::success();
+    }
+
+    std::vector<PageID> chain;
+    std::unordered_set<std::uint64_t> seen;
+    for (PageID current = m_db_header.free_page_root; current.is_valid();) {
+        if (current.value() == 0 || !seen.insert(current.value()).second) {
+            return Status::Corruption;
+        }
+        auto page_res = read_page(current);
+        if (!page_res) return page_res.error();
+        const auto header = page_res.value().read_header();
+        if (header.page_type != PageType::FreeSpace ||
+            header.payload_size < FREE_BITMAP_HEADER_SIZE) {
+            return Status::Corruption;
+        }
+        chain.push_back(current);
+        current = PageID(read_u64_le(page_res.value().payload_span(), 8));
+    }
+
+    if (chain.empty()) return Result<void>::success();
+
+    auto free_pages = m_free_page_manager.snapshot();
+    std::sort(free_pages.begin(), free_pages.end(),
+              [](PageID a, PageID b) { return a.value() < b.value(); });
+
+    bool changed = false;
+    std::unordered_set<std::uint64_t> free_set;
+    free_set.reserve(free_pages.size());
+    for (PageID id : free_pages) free_set.insert(id.value());
+
+    std::size_t free_idx = 0;
+    for (std::size_t i = 0; i < chain.size(); ++i) {
+        while (free_idx < free_pages.size() &&
+               (seen.contains(free_pages[free_idx].value()) ||
+                !free_set.contains(free_pages[free_idx].value()))) {
+            ++free_idx;
+        }
+        if (free_idx >= free_pages.size()) break;
+        const PageID candidate = free_pages[free_idx];
+        const PageID old_id = chain[i];
+        if (candidate.value() >= old_id.value()) break;
+
+        auto page_res = read_page(old_id);
+        if (!page_res) return page_res.error();
+        Page moved = std::move(page_res.value());
+        Page moved_copy(candidate, m_config.page_size());
+        std::copy(moved.data().begin(), moved.data().end(), moved_copy.data().begin());
+        auto hdr = moved_copy.read_header();
+        hdr.page_id = candidate;
+        moved_copy.write_header(hdr);
+        auto wr = write_page(moved_copy);
+        if (!wr) return wr;
+
+        free_set.erase(candidate.value());
+        free_set.insert(old_id.value());
+        seen.erase(old_id.value());
+        seen.insert(candidate.value());
+        chain[i] = candidate;
+        ++free_idx;
+        changed = true;
+    }
+
+    if (!changed) return Result<void>::success();
+
+    m_db_header.free_page_root = chain.front();
+    for (std::size_t i = 0; i < chain.size(); ++i) {
+        auto page_res = read_page(chain[i]);
+        if (!page_res) return page_res.error();
+        Page p = std::move(page_res.value());
+        const PageID next = (i + 1 < chain.size()) ? chain[i + 1] : PageID{};
+        write_u64_le(p.payload_span(), 8, next.value());
+        auto wr = write_page(p);
+        if (!wr) return wr;
+    }
+
+    std::vector<PageID> updated_free;
+    updated_free.reserve(free_set.size());
+    for (const auto v : free_set) updated_free.push_back(PageID(v));
+    return m_free_page_manager.restore(std::move(updated_free));
 }
 
 Result<std::uint64_t> DiskManager::truncate_unused_tail_pages() {

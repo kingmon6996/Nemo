@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_SRC_API_INTERNAL_HPP
 #define NEMO_SRC_API_INTERNAL_HPP
 
@@ -80,8 +83,16 @@ nemo::Result<void> update_page_row(
     const std::vector<types::Value>& row);
 nemo::Result<void> erase_page_row(
     SharedDatabaseState& state, TableData& table, std::size_t row_index);
+nemo::Result<std::uint64_t> compact_table_pages(
+    SharedDatabaseState& state, TableData& table);
+nemo::Result<std::uint64_t> vacuum_database(
+    SharedDatabaseState& state);
 nemo::Result<std::optional<std::vector<types::Value>>> fetch_paged_row(
     SharedDatabaseState& state, const TableData& table, std::size_t row_index);
+nemo::Result<std::optional<std::vector<types::Value>>> lookup_paged_pk_row(
+    SharedDatabaseState& state, TableData& table, std::int64_t target_id);
+nemo::Result<std::vector<std::vector<types::Value>>> scan_paged_pk_between(
+    SharedDatabaseState& state, TableData& table, std::int64_t lo_id, std::int64_t hi_id);
 nemo::Result<void> scan_paged_rows(
     SharedDatabaseState& state, const TableData& table,
     std::size_t max_rows,
@@ -192,15 +203,61 @@ struct TableData {
     std::shared_ptr<storage::TupleLayout> cached_layout;
     std::vector<types::TypeID> cached_col_types;
     std::uint64_t cached_layout_version{0};
-    // Phase 5: row visibility flags, parallel to sample_rows.
+    // row visibility flags, parallel to sample_rows.
     // Bit 0 (0x01) = committed (visible to readers).
     // Bit 1 (0x02) = deleted   (soft-delete, invisible to readers).
     // Rows inserted inside an open transaction have flags=0 until COMMIT sets bit 0.
     // Auto-committed INSERTs (outside explicit transaction) set bit 0 immediately.
     // NOTE: std::atomic<T> is not copyable/movable, so we store plain uint8_t and
     //       use std::atomic_ref<uint8_t> (C++20) for atomic access at the call sites.
+    struct AtomicSizeT {
+        std::atomic<std::size_t> val{0};
+        AtomicSizeT() = default;
+        explicit AtomicSizeT(std::size_t v) noexcept : val(v) {}
+        std::size_t load(std::memory_order m = std::memory_order_acquire) const noexcept {
+            return val.load(m);
+        }
+        void store(std::size_t v, std::memory_order m = std::memory_order_release) noexcept {
+            val.store(v, m);
+        }
+        operator std::size_t() const noexcept { return val.load(std::memory_order_acquire); }
+        AtomicSizeT& operator=(std::size_t v) noexcept {
+            val.store(v, std::memory_order_release);
+            return *this;
+        }
+        std::size_t operator+=(std::size_t d) noexcept {
+            return val.fetch_add(d, std::memory_order_release) + d;
+        }
+        std::size_t operator-=(std::size_t d) noexcept {
+            return val.fetch_sub(d, std::memory_order_release) - d;
+        }
+        std::size_t operator++() noexcept {
+            return val.fetch_add(1, std::memory_order_release) + 1;
+        }
+        std::size_t operator++(int) noexcept {
+            return val.fetch_add(1, std::memory_order_release);
+        }
+        std::size_t operator--() noexcept {
+            return val.fetch_sub(1, std::memory_order_release) - 1;
+        }
+        std::size_t operator--(int) noexcept {
+            return val.fetch_sub(1, std::memory_order_release);
+        }
+    };
+
+    struct SparsePkPageEntry {
+        std::int64_t min_id{0};
+        std::int64_t max_id{0};
+        PageID page_id{};
+    };
+
     std::vector<uint8_t> row_flags;
-    std::size_t total_rows{0};
+    AtomicSizeT total_rows{0};
+    std::atomic<std::uint64_t> data_version{1};
+    mutable std::mutex sparse_pk_mutex;
+    std::vector<SparsePkPageEntry> sparse_pk_index;
+    std::uint64_t sparse_pk_version{0};
+    bool sparse_pk_monotonic{false};
     TableStatistics stats;
     std::size_t autoincrement_col_idx{static_cast<std::size_t>(-1)};
     std::string autoincrement_seq_name{""};
@@ -246,7 +303,7 @@ struct TableData {
         return static_cast<std::size_t>(-1);
     }
 
-    // Phase 5: append a row; caller holds unique_lock on mutex.
+    // append a row; caller holds unique_lock on mutex.
     // committed=true  → auto-commit path (single statement outside txn)
     // committed=false → inside explicit transaction; commit() must mark it visible
     std::size_t push_row(std::vector<types::Value> row, bool committed = true) {
@@ -258,7 +315,7 @@ struct TableData {
         return idx;
     }
 
-    // Phase 5: mark a range of rows as committed (called on COMMIT)
+    // mark a range of rows as committed (called on COMMIT)
     void commit_rows(std::size_t from_idx) noexcept {
         for (std::size_t i = from_idx; i < row_flags.size(); ++i) {
             uint8_t f = std::atomic_ref<uint8_t>(row_flags[i]).load(std::memory_order_acquire);
@@ -269,7 +326,7 @@ struct TableData {
         }
     }
 
-    // Phase 5: mark a range of rows as deleted (soft-delete on ROLLBACK)
+    // mark a range of rows as deleted (soft-delete on ROLLBACK)
     void delete_rows(std::size_t from_idx) noexcept {
         for (std::size_t i = from_idx; i < row_flags.size(); ++i) {
             uint8_t f = std::atomic_ref<uint8_t>(row_flags[i]).load(std::memory_order_acquire);
@@ -280,7 +337,7 @@ struct TableData {
         }
     }
 
-    // Phase 5: is a row visible to Read-Committed readers?
+    // is a row visible to Read-Committed readers?
     // committed=1 and not deleted=1
     bool is_row_visible(std::size_t idx) const noexcept {
         if (idx >= row_flags.size()) return true;  // legacy row (no flag) → visible
@@ -289,7 +346,7 @@ struct TableData {
         return (f & 0x01) && !(f & 0x02);
     }
 
-    // Phase 5: compact — purge logically-deleted rows (called on checkpoint or VACUUM)
+    // compact — purge logically-deleted rows (called on checkpoint or VACUUM)
     void compact() {
         if (storage_record_ids.size() < sample_rows.size()) {
             storage_record_ids.resize(sample_rows.size());
@@ -320,10 +377,8 @@ struct TableData {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Phase 6: In-memory ordered index (B+ Tree semantics over std::map)
+// In-memory ordered index (B+ Tree semantics over std::map)
 // Key = single column Value, Value = list of row-indices in sample_rows.
-// ---------------------------------------------------------------------------
 
 struct ValueLess {
     // Extract a double from a numeric Value (inline — cannot call query_engine::value_as_double here)
@@ -612,11 +667,11 @@ public:
     std::unordered_map<std::string, std::string> views;
     std::unordered_set<std::string> secondary_indexes;
 
-    // Phase 6: live in-memory indexes — keyed by index_name (lowercase)
+    // live in-memory indexes — keyed by index_name (lowercase)
     // Each InMemoryIndex tracks one column of one table.
     std::unordered_map<std::string, std::shared_ptr<InMemoryIndex>> indexes;
 
-    // Phase 6: helper — find index for (table, column), null if none
+    // helper — find index for (table, column), null if none
     std::shared_ptr<InMemoryIndex> get_index(const std::string& tbl_lower,
                                               const std::string& col_lower) const {
         // secondary_indexes holds names; we need to scan indexes map for matching table+col
@@ -626,7 +681,7 @@ public:
         return nullptr;
     }
 
-    // Phase 6: notify all indexes on a table that a new row was inserted
+    // notify all indexes on a table that a new row was inserted
     void index_on_insert(const std::string& tbl_lower, std::size_t row_idx,
                          const std::vector<types::Value>& row) noexcept {
         for (auto& [name, idx] : indexes) {
@@ -637,7 +692,7 @@ public:
         }
     }
 
-    // Phase 6: batched index notification — one mutex lock per index per chunk
+    // batched index notification — one mutex lock per index per chunk
     void index_on_insert_batch(const std::string& tbl_lower,
                                const TableData& tbl,
                                std::size_t start_idx,
@@ -657,7 +712,7 @@ public:
         }
     }
 
-    // Phase 6: check whether any index covers any of the modified columns
+    // check whether any index covers any of the modified columns
     bool table_has_index_on_any(const std::string& tbl_lower,
                                 std::span<const std::size_t> modified_cols) const noexcept {
         if (indexes.empty()) return false;
@@ -670,7 +725,7 @@ public:
         return false;
     }
 
-    // Phase 6: notify all indexes on a table that a row was deleted
+    // notify all indexes on a table that a row was deleted
     void index_on_delete(const std::string& tbl_lower, std::size_t row_idx,
                          const std::vector<types::Value>& row) noexcept {
         for (auto& [name, idx] : indexes) {
@@ -681,17 +736,80 @@ public:
         }
     }
 
-    // Phase 3: WAL manager — set by Database::open(), null until Phase 3 wiring
+    // WAL manager — set by Database::open(), null until Phase 3 wiring
     wal::WALManager* wal_manager{nullptr};
 
-    // Phase 3: monotonic transaction-ID counter (per-database)
+    // monotonic transaction-ID counter (per-database)
     std::atomic<transaction::TransactionID> next_txn_id{transaction::INITIAL_TRANSACTION_ID};
 
-    // Phase 5: intra-process open connection count (advisory, not a lock)
+    // intra-process open connection count (advisory, not a lock)
     std::atomic<int> connection_count{0};
 
-    // Configured worker budget for demand-driven parallel execution (default 1; never CPU count)
-    std::atomic<std::size_t> max_workers{1};
+    // Connection-driven concurrency budget (never user min/max writer inputs or CPU count)
+    std::atomic<std::size_t> max_connections{16};
+
+    // Dynamic micro-batched async write state (for one-by-one autocommit streams in Normal/Off mode)
+    struct PendingInsertBatch {
+        std::shared_ptr<TableData> table;
+        std::string table_lower;
+        std::uint64_t schema_version{0};
+        std::vector<std::byte> packed_bytes;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> slices;
+        std::vector<std::vector<types::Value>> rows;
+        std::vector<transaction::TransactionID> txn_ids;
+        bool need_row_objects{false};
+
+        std::size_t count() const noexcept { return slices.size(); }
+        bool empty() const noexcept { return slices.empty(); }
+        void clear() {
+            table.reset();
+            table_lower.clear();
+            schema_version = 0;
+            packed_bytes.clear();
+            slices.clear();
+            rows.clear();
+            txn_ids.clear();
+            need_row_objects = false;
+        }
+    };
+
+    struct DynamicWriteSlot {
+        std::mutex mutex;
+        PendingInsertBatch batch;
+    };
+
+    std::mutex write_slots_mutex;
+    std::vector<std::shared_ptr<DynamicWriteSlot>> write_slots;
+    std::mutex pending_write_mutex;
+    std::condition_variable pending_write_cv;
+    std::atomic<std::size_t> pending_write_batches{0};
+    std::atomic<bool> has_pending_async_writes{false};
+    std::atomic<int> latched_write_error{static_cast<int>(Status::OK)};
+
+    void register_write_slot(const std::shared_ptr<DynamicWriteSlot>& slot) {
+        if (!slot) return;
+        std::lock_guard<std::mutex> lk(write_slots_mutex);
+        write_slots.push_back(slot);
+    }
+
+    void unregister_write_slot(const std::shared_ptr<DynamicWriteSlot>& slot) {
+        if (!slot) return;
+        std::lock_guard<std::mutex> lk(write_slots_mutex);
+        auto it = std::find(write_slots.begin(), write_slots.end(), slot);
+        if (it != write_slots.end()) write_slots.erase(it);
+    }
+
+    void latch_write_error(Status st) noexcept {
+        if (st == Status::OK) return;
+        int expected = static_cast<int>(Status::OK);
+        latched_write_error.compare_exchange_strong(
+            expected, static_cast<int>(st), std::memory_order_acq_rel);
+    }
+
+    Status take_latched_write_error() noexcept {
+        return static_cast<Status>(
+            latched_write_error.exchange(static_cast<int>(Status::OK), std::memory_order_acq_rel));
+    }
 
     // Incremental persistence / WAL tracking
     std::atomic<bool> metadata_dirty{false};
@@ -705,6 +823,21 @@ public:
         if (!wal_manager) return nemo::Status::InvalidState;
         try {
             wal::LSN lsn = wal_manager->append(record);
+            return lsn.value();
+        } catch (const std::exception& error) {
+            NEMO_LOG_ERROR("WAL", error.what());
+            return nemo::Status::IOError;
+        }
+    }
+
+    nemo::Result<std::uint64_t> wal_append_raw(
+        transaction::TransactionID txn_id,
+        wal::LogRecordType type,
+        wal::LSN undo_next_lsn,
+        std::span<const std::uint8_t> payload) {
+        if (!wal_manager) return nemo::Status::InvalidState;
+        try {
+            wal::LSN lsn = wal_manager->append_raw(txn_id, type, undo_next_lsn, payload);
             return lsn.value();
         } catch (const std::exception& error) {
             NEMO_LOG_ERROR("WAL", error.what());
@@ -934,7 +1067,7 @@ public:
                     }
                     tbl->sample_rows.push_back(std::move(row_vals));
                 }
-                // Phase 5: stamp all loaded rows as committed (they were persisted as committed)
+                // stamp all loaded rows as committed (they were persisted as committed)
                 tbl->row_flags.clear();
                 for (std::size_t ri = 0; ri < tbl->sample_rows.size(); ++ri) {
                     tbl->row_flags.emplace_back(static_cast<uint8_t>(0x01));
@@ -1133,13 +1266,14 @@ public:
     std::vector<types::Value> scratch_row;
     std::vector<std::byte> scratch_encoded_row;
     std::vector<std::uint8_t> scratch_wal_payload;
+    std::shared_ptr<SharedDatabaseState::DynamicWriteSlot> write_slot;
     // Cached last append page per explicit transaction
     TableData* txn_cached_append_table{nullptr};
     PageID txn_cached_append_page_id{};
     // Per-connection SELECT table cache for concurrent workloads
     std::unordered_map<std::string, std::shared_ptr<TableData>> select_table_cache;
 
-    // Phase 5: track pending (uncommitted) rows per table lazily on first write
+    // track pending (uncommitted) rows per table lazily on first write
     // so commit()/rollback() can stamp visibility flags without touching db_mutex.
     std::unordered_map<TableData*, std::size_t> pending_row_starts;
     std::vector<std::shared_ptr<TableData>> pending_tables;
@@ -1309,6 +1443,9 @@ nemo::Result<Result> execute_compiled_insert_plan(
     Connection* connection,
     const ConnectionImpl::CompiledInsertPlan& plan,
     std::span<const types::Value> parameters);
+
+nemo::Result<void> drain_all_pending_writes(SharedDatabaseState& state);
+nemo::Result<void> flush_connection_pending_writes(ConnectionImpl* impl);
 
 } // namespace nemo::api
 

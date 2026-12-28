@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_STORAGE_DISK_MANAGER_HPP
 #define NEMO_STORAGE_DISK_MANAGER_HPP
 
@@ -41,13 +44,25 @@ public:
 
     Result<Page> read_page(PageID page_id);
     Result<void> write_page(const Page& page);
+    // Two-phase crash-safe batched write helpers (caller MUST flush WAL between steps):
+    //   1. log_page_image_buffered(page) appends PageWrite image to WAL without fsync
+    //   2. WALManager::flush() (or flush_up_to_immediate) persists all logged images
+    //   3. write_page_data_only(page) writes checksummed page bytes to data.nm
+    Result<std::uint64_t> log_page_image_buffered(Page& page);
+    Result<void> write_page_data_only(const Page& page);
     Result<void> write_page_from_recovery(const Page& page);
 
     Result<PageID> allocate_page();
     Result<PageID> reserve_page_id();
     Result<void> deallocate_page(PageID page_id);
+    // Mark a page already validated in the BufferPool (non-0, non-FreeSpace) as free
+    // without performing a raw disk read that fails on unflushed newly allocated pages.
+    Result<void> release_validated_page(PageID page_id);
 
     Result<void> flush();
+    std::vector<PageID> free_page_snapshot() const;
+    Result<void> restore_free_pages(std::vector<PageID> free_pages);
+    Result<void> relocate_free_page_bitmap_low();
     Result<std::uint64_t> truncate_unused_tail_pages();
     Result<void> reload_after_recovery();
     std::unique_lock<std::recursive_mutex> checkpoint_guard() {
@@ -74,6 +89,7 @@ private:
     Result<void> persist_free_page_bitmap();
     Result<std::uint64_t> calculate_offset(PageID page_id) const;
     Result<void> write_page_impl(const Page& page, bool log_page_image);
+    Result<std::uint64_t> append_page_image_raw(Page& mutable_page, std::uint64_t offset, PageHeader& header);
 
     Config m_config;
     DatabaseHeader m_db_header;

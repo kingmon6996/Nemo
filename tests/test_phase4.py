@@ -1,3 +1,6 @@
+# Copyright 2026 Pravanjan Roy (kingmon6996)
+# SPDX-License-Identifier: Apache-2.0
+
 """
 Phase 4 — Crash Recovery tests
 Covers: CheckpointManager, RecoveryManager, ARIES pipeline, master.nm,
@@ -30,9 +33,7 @@ except ImportError:
     pytest.skip("nemo not installed – run after build", allow_module_level=True)
 
 
-# ---------------------------------------------------------------------------
 # Test 1: checkpoint() does NOT raise on a fresh database
-# ---------------------------------------------------------------------------
 
 def test_checkpoint_no_raise_fresh_db():
     name = "p4_fresh"
@@ -45,9 +46,7 @@ def test_checkpoint_no_raise_fresh_db():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 2: master.nm appears after checkpoint()
-# ---------------------------------------------------------------------------
 
 def test_master_nm_created_after_checkpoint():
     name = "p4_master"
@@ -63,9 +62,7 @@ def test_master_nm_created_after_checkpoint():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 3: checkpoint() does NOT raise after writes
-# ---------------------------------------------------------------------------
 
 def test_checkpoint_after_writes():
     name = "p4_writes"
@@ -82,9 +79,7 @@ def test_checkpoint_after_writes():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 4: data survives a close+reopen (simulates crash recovery path)
-# ---------------------------------------------------------------------------
 
 def test_data_survives_reopen():
     name = "p4_survive"
@@ -108,9 +103,7 @@ def test_data_survives_reopen():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 5: recovery_complete is True after opening a fresh database
-# ---------------------------------------------------------------------------
 
 def test_recovery_complete_fresh_db():
     name = "p4_rcfresh"
@@ -125,9 +118,7 @@ def test_recovery_complete_fresh_db():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 6: WAL directory exists after connect
-# ---------------------------------------------------------------------------
 
 def test_wal_directory_exists():
     name = "p4_waldir"
@@ -141,9 +132,7 @@ def test_wal_directory_exists():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 7: corrupt WAL segment → explicit database open error
-# ---------------------------------------------------------------------------
 
 def test_open_survives_corrupt_wal():
     name = "p4_corrupt"
@@ -167,9 +156,7 @@ def test_open_survives_corrupt_wal():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 8: multiple checkpoints do not raise
-# ---------------------------------------------------------------------------
 
 def test_multiple_checkpoints():
     name = "p4_multick"
@@ -187,9 +174,7 @@ def test_multiple_checkpoints():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 9: statistics() dict contains recovery_complete key
-# ---------------------------------------------------------------------------
 
 def test_statistics_has_recovery_complete():
     name = "p4_stats"
@@ -204,9 +189,7 @@ def test_statistics_has_recovery_complete():
         _cleanup(name)
 
 
-# ---------------------------------------------------------------------------
 # Test 10: checkpoint() after reopen updates master.nm mtime
-# ---------------------------------------------------------------------------
 
 def test_checkpoint_updates_master_nm():
     name = "p4_mtime"

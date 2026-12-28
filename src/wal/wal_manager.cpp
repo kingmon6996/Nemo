@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/wal/wal_manager.hpp"
 #include <algorithm>
 #include <charconv>
@@ -52,9 +55,13 @@ transaction::TransactionID WALManager::current_transaction_id() const noexcept {
 }
 
 WALManager::WALManager(const std::string& wal_directory, DurabilityMode mode,
-                       std::uint64_t max_segment_size)
+                       std::uint64_t max_segment_size,
+                       std::size_t write_buffer_bytes)
     : m_wal_directory(wal_directory), m_mode(mode),
-      m_max_segment_size(max_segment_size) {
+      m_max_segment_size(max_segment_size),
+      m_buffer_capacity(write_buffer_bytes >= 64 * 1024 ? write_buffer_bytes : BUFFER_CAPACITY),
+      m_normal_flush_bytes(std::clamp<std::size_t>(
+          m_buffer_capacity / 8, NORMAL_FLUSH_BYTES, 2ULL * 1024 * 1024)) {
     if (m_max_segment_size < WALSegment::HEADER_SIZE) {
         throw std::invalid_argument("WAL segment size is smaller than its header.");
     }
@@ -62,8 +69,8 @@ WALManager::WALManager(const std::string& wal_directory, DurabilityMode mode,
         std::filesystem::create_directories(m_wal_directory);
     }
 
-    m_buffer = std::make_unique<LogBuffer>(BUFFER_CAPACITY);
-    m_flush_buffer.reserve(BUFFER_CAPACITY);
+    m_buffer = std::make_unique<LogBuffer>(m_buffer_capacity);
+    m_flush_buffer.reserve(m_buffer_capacity);
 
     std::vector<std::uint64_t> segment_ids;
     for (const auto& entry : std::filesystem::directory_iterator(m_wal_directory)) {
@@ -126,7 +133,8 @@ WALManager::WALManager(const std::string& wal_directory, DurabilityMode mode,
             if (record.get_txn_id() != 0) {
                 m_max_transaction_id = std::max(
                     m_max_transaction_id, record.get_txn_id());
-                if (record.get_type() != LogRecordType::InsertAutoCommit) {
+                if (record.get_type() != LogRecordType::InsertAutoCommit &&
+                    record.get_type() != LogRecordType::InsertBatchAutoCommit) {
                     m_transaction_last_lsn[record.get_txn_id()] = record.get_lsn();
                     if (record.get_type() == LogRecordType::TxnBegin) {
                         m_active_transactions[record.get_txn_id()] = {
@@ -239,7 +247,8 @@ LSN WALManager::append_locked(LogRecord& record) {
     m_next_lsn.store(assigned_value + 1, std::memory_order_release);
     if (txn_id != 0) {
         m_max_transaction_id = std::max(m_max_transaction_id, txn_id);
-        if (record.get_type() != LogRecordType::InsertAutoCommit) {
+        if (record.get_type() != LogRecordType::InsertAutoCommit &&
+            record.get_type() != LogRecordType::InsertBatchAutoCommit) {
             m_transaction_last_lsn[txn_id] = assigned_lsn;
             if (record.get_type() == LogRecordType::TxnBegin) {
                 m_active_transactions[txn_id] = {
@@ -258,6 +267,75 @@ LSN WALManager::append_locked(LogRecord& record) {
         }
     }
     return assigned_lsn;
+}
+
+LSN WALManager::append_raw(transaction::TransactionID txn_id,
+                           LogRecordType type,
+                           LSN undo_next_lsn,
+                           std::span<const std::uint8_t> payload) {
+    const std::size_t record_size = LogRecord::HEADER_SIZE + payload.size();
+    if (record_size > m_buffer->capacity()) {
+        throw std::length_error("Log record exceeds WAL buffer capacity.");
+    }
+
+    for (;;) {
+        std::unique_lock<std::mutex> append_lock(m_append_mutex);
+        if (m_failed.load(std::memory_order_acquire)) {
+            throw std::runtime_error("WAL manager is in a failed state.");
+        }
+        if (m_buffer->capacity() - m_buffer->size() < record_size) {
+            append_lock.unlock();
+            flush();
+            continue;
+        }
+
+        const auto assigned_value = m_next_lsn.load(std::memory_order_relaxed);
+        if (assigned_value == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("WAL LSN space is exhausted.");
+        }
+        const LSN assigned_lsn(assigned_value);
+        LSN prev_lsn = LSN::invalid();
+        if (txn_id != 0 && type != LogRecordType::InsertAutoCommit &&
+            type != LogRecordType::InsertBatchAutoCommit) {
+            const auto previous = m_transaction_last_lsn.find(txn_id);
+            if (previous != m_transaction_last_lsn.end()) {
+                prev_lsn = previous->second;
+            }
+        }
+        if (!m_buffer->append_raw(
+                assigned_lsn, txn_id, prev_lsn, undo_next_lsn, type, payload)) {
+            throw std::logic_error("WAL buffer capacity changed during append.");
+        }
+
+        if (m_buffer_last_lsn == 0) {
+            m_buffer_first_lsn = assigned_value;
+            m_first_buffered_at = std::chrono::steady_clock::now();
+        }
+        m_buffer_last_lsn = assigned_value;
+        m_next_lsn.store(assigned_value + 1, std::memory_order_release);
+        if (txn_id != 0) {
+            m_max_transaction_id = std::max(m_max_transaction_id, txn_id);
+            if (type != LogRecordType::InsertAutoCommit &&
+                type != LogRecordType::InsertBatchAutoCommit) {
+                m_transaction_last_lsn[txn_id] = assigned_lsn;
+                if (type == LogRecordType::TxnBegin) {
+                    m_active_transactions[txn_id] = {
+                        txn_id, assigned_value, assigned_value};
+                } else {
+                    auto active = m_active_transactions.find(txn_id);
+                    if (active != m_active_transactions.end()) {
+                        active->second.last_lsn = assigned_value;
+                    }
+                }
+                if (type == LogRecordType::TxnCommit ||
+                    type == LogRecordType::TxnEnd) {
+                    m_active_transactions.erase(txn_id);
+                    m_transaction_last_lsn.erase(txn_id);
+                }
+            }
+        }
+        return assigned_lsn;
+    }
 }
 
 LSN WALManager::append_autocommit(transaction::TransactionID txn_id,
@@ -566,6 +644,22 @@ void WALManager::flush_up_to(LSN target_lsn) {
     }
 }
 
+void WALManager::flush_up_to_immediate(LSN target_lsn) {
+    const auto target_value = target_lsn.value();
+    if (target_value == 0) return;
+
+    const auto next_val = m_next_lsn.load(std::memory_order_acquire);
+    if (target_value >= next_val) {
+        throw std::invalid_argument(
+            "Cannot flush an LSN that has not been appended (target=" +
+            std::to_string(target_value) + ", next=" + std::to_string(next_val) + ").");
+    }
+
+    while (m_flushed_lsn.load(std::memory_order_acquire) < target_value) {
+        execute_flush(false, target_value);
+    }
+}
+
 void WALManager::commit_flush(LSN target_lsn) {
     const auto target_value = target_lsn.value();
     if (target_value == 0) return;
@@ -584,7 +678,7 @@ void WALManager::commit_flush(LSN target_lsn) {
         if (m_buffer_last_lsn != 0) {
             const std::size_t buffered = m_buffer->size();
             const auto elapsed = std::chrono::steady_clock::now() - m_first_buffered_at;
-            should_flush = (buffered >= NORMAL_FLUSH_BYTES) ||
+            should_flush = (buffered >= m_normal_flush_bytes) ||
                            (elapsed >= NORMAL_FLUSH_INTERVAL);
         }
     }

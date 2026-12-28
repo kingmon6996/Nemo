@@ -15,12 +15,13 @@ For a database opened as `.nemo/<name>/data.nm`, WAL segments are stored in
 `.nemo/<name>/master.nm`. A standalone database file uses a sibling directory
 named `<filename>.wal` and a uniquely named `<filename>.master.nm` master record.
 
-Segments have a 24-byte header and a maximum size of 256 MB. A new numbered
+Segments have a 24-byte header and roll at 32 MB by default. A new numbered
 segment is opened before the next batch would exceed that limit. Existing
 segments are scanned and validated on open; a malformed or torn record fails
-open rather than being silently overwritten. Segments that are
-no longer required by the latest durable checkpoint are truncated after the
-checkpoint master record is atomically published.
+open rather than being silently overwritten. When no active transactions remain
+and the WAL exceeds 64 KB, `CheckpointManager::perform_checkpoint()` rotates to
+a fresh segment before writing `CheckpointBegin`/`CheckpointEnd`, allowing older
+segments to be completely removed (typically leaving `~0.000 MB` on disk).
 
 Checkpoints flush data pages and the WAL before publishing the master record.
 They are triggered after 64 MiB of WAL growth or five minutes (checked by a
@@ -56,9 +57,14 @@ LSN into non-header pages and recalculates their checksums.
 ## Flush and group commit
 
 In `Normal` mode, `flush_up_to(lsn)` waits for up to 5 ms for more records,
-unless the 4 MB buffer threshold is reached first. Appending remains available
-during that wait. `Full` and `Off` modes do not wait for the batching window;
-explicit flush requests still perform a durable flush.
+unless the adaptive flush threshold (`clamp(buffer_capacity / 8, 256 KB, 2 MB)`)
+is reached first. Appending remains available during that wait. Internal page
+evictions and batched `BufferPool::flush_all()` call `flush_up_to_immediate(lsn)`
+so WAL-before-data flushes never stall on the 5 ms group-commit window. `Full`
+flushes every commit synchronously; `Off` buffers until explicit flush/checkpoint.
+Autocommit single-row and 64-row micro-batch writes use compact
+`InsertAutoCommit = 17` and `InsertBatchAutoCommit = 18` records without
+`TxnBegin`/`TxnCommit` framing.
 
 The buffer is double-buffered: a flush swaps the active buffer under the append
 lock, writes the detached batch, then performs an OS-level durable flush

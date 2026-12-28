@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/wal/log_reader.hpp"
 #include "nemo/wal/wal_manager.hpp"
 

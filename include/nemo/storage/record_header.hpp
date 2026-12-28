@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef NEMO_STORAGE_RECORD_HEADER_HPP
 #define NEMO_STORAGE_RECORD_HEADER_HPP
 
@@ -26,7 +29,17 @@ struct RecordHeader {
     static constexpr std::uint16_t FLAG_VARLEN_OFFSETS_INCLUDE_NULLS = 1 << 3;
     static constexpr std::uint16_t FLAG_COMPACT_HEADER = 1 << 4;
     static constexpr std::uint16_t FLAG_VARLEN_VARINT = 1 << 5;
+    static constexpr std::uint16_t FLAG_COMPACT_INTS = 1 << 6;
     static constexpr std::size_t COMPACT_HEADER_SIZE = 6; // u32 size + u16 flags
+
+    static inline std::uint64_t zigzag_encode_i64(std::int64_t v) noexcept {
+        const std::uint64_t uv = static_cast<std::uint64_t>(v);
+        return (uv << 1) ^ static_cast<std::uint64_t>(v < 0 ? ~std::uint64_t{0} : std::uint64_t{0});
+    }
+
+    static inline std::int64_t zigzag_decode_i64(std::uint64_t z) noexcept {
+        return static_cast<std::int64_t>((z >> 1) ^ (std::uint64_t{0} - (z & std::uint64_t{1})));
+    }
 
     static inline std::uint16_t read_flags_le(const std::byte* data) noexcept {
         std::uint16_t f = 0;

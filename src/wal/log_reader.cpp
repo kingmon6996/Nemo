@@ -1,3 +1,6 @@
+// Copyright 2026 Pravanjan Roy (kingmon6996)
+// SPDX-License-Identifier: Apache-2.0
+
 #include "nemo/wal/log_reader.hpp"
 #include <filesystem>
 #include <algorithm>
@@ -53,7 +56,6 @@ bool LogReader::seek_to_lsn(LSN lsn) {
     
     // Find the segment containing this LSN
     // In a full implementation, we'd open segments and check m_start_lsn.
-    // For simplicity, we just scan from the first segment until we hit the LSN.
     if (!seek_to_first()) return false;
     
     while (true) {

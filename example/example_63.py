@@ -32,7 +32,7 @@ def main():
 
     shutil.rmtree(f".nemo/{DB_NAME}", ignore_errors=True)
 
-    db = nemo.connect(DB_NAME, buffer_pool_mb=64, durability="normal")
+    db = nemo.connect(DB_NAME, buffer_pool_mb=512, durability="normal", min_connections=1, max_connections=12)
     with db.connect_sync() as conn:
         conn.execute("CREATE TABLE users (id INT PRIMARY KEY, name TEXT, tier TEXT);")
         conn.execute("CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, amount DOUBLE, region INT);")

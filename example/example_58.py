@@ -31,7 +31,7 @@ def run_mode(mode: str, count: int) -> None:
     db_name = f"example_58_durability_{mode}"
     shutil.rmtree(f".nemo/{db_name}", ignore_errors=True)
 
-    db = nemo.connect(db_name, buffer_pool_mb=32, durability=mode)
+    db = nemo.connect(db_name, buffer_pool_mb=512, durability=mode, min_connections=1, max_connections=12)
     with db.connect_sync() as conn:
         conn.execute(SQL_CREATE)
 
@@ -47,7 +47,7 @@ def run_mode(mode: str, count: int) -> None:
     db.close()
 
     # Reopen and confirm durability
-    db_check = nemo.connect(db_name, buffer_pool_mb=32, durability=mode)
+    db_check = nemo.connect(db_name, buffer_pool_mb=512, durability=mode, min_connections=1, max_connections=12)
     with db_check.connect_sync() as conn:
         verified = conn.execute("SELECT COUNT(*) FROM metrics;").fetchone()[0]
     db_check.close()
@@ -72,7 +72,7 @@ def main():
 
     print("\n[2] Verifying invalid durability rejection:")
     try:
-        nemo.connect("example_58_invalid", durability="invalid_mode")
+        nemo.connect("example_58_invalid", durability="invalid_mode", buffer_pool_mb=512, min_connections=1, max_connections=12)
         raise AssertionError("Expected ValueError for invalid durability mode")
     except ValueError as exc:
         print(f"   -> Correctly rejected invalid mode: {exc}")

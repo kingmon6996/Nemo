@@ -18,7 +18,7 @@ def main():
 
     import shutil; shutil.rmtree(f".nemo/{DB_NAME}", ignore_errors=True)
     try:
-        with nemo.connect(DB_NAME) as db:
+        with nemo.connect(DB_NAME, buffer_pool_mb=512, min_connections=1, max_connections=12, durability="normal") as db:
             with db.connect_sync() as conn:
                 print("\n[1] Creating message queue table...")
                 conn.execute("""

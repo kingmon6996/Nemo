@@ -184,8 +184,8 @@ Nemo supports relational ranges (e.g. `[lower, upper)` or `(lower, upper]`) repr
 | `current_time()` | `TIME` | Current system time (`HH:MM:SS`). | `SELECT current_time();` |
 | `current_timestamp()` | `TIMESTAMP`| Current UTC timestamp in ISO 8601 (`YYYY-MM-DDTHH:MM:SSZ`). | `SELECT current_timestamp();` |
 | `now()` | `TIMESTAMP`| Standard alias for `current_timestamp()`. | `SELECT now();` |
-| `extract(field FROM ts)` | `BIGINT` | Extracts part: `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`, `'second'`. | `SELECT extract('year' FROM created_at);` |
-| `date_part(field, ts)` | `BIGINT` | Function syntax alias for `extract`. | `SELECT date_part('month', created_at);` |
+| `extract(field, ts)` | `BIGINT` | Extracts part: `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`, `'second'`. | `SELECT extract('year', created_at);` |
+| `date_part(field, ts)` | `BIGINT` | Function-call alias for `extract`. | `SELECT date_part('month', created_at);` |
 
 ---
 
@@ -258,6 +258,10 @@ Durable database-managed sequences provide atomic, monotonically increasing iden
 ---
 
 ## Related Runnable Examples
+
+Run [`benchmark_sql_functions.py`](../benchmarks/benchmark_sql_functions.py)
+to exercise and time every function in this catalog. It records individual
+results and returns a nonzero exit status if a documented function fails.
 
 - [`example_4.py`](../example/example_4.py): Complete Built-in SQL Functions Catalog Overview.
 - [`example_22.py`](../example/example_22.py): JSON & JSONB Functions (`json_extract`, `json_length`, `json_contains`, `json_set`).

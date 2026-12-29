@@ -40,7 +40,7 @@ def main():
     shutil.rmtree(f".nemo/{custom_db_name}", ignore_errors=True)
 
     # 1. Default auto-sized configuration (safe 512 MB cap on servers)
-    db_auto = nemo.connect(auto_db_name, durability="normal")
+    db_auto = nemo.connect(auto_db_name, durability="normal", buffer_pool_mb=512, min_connections=1, max_connections=12)
     auto_stats = db_auto._db.statistics()
     print("\n[1] Default auto-sized configuration:")
     print(f"   * Buffer pool RAM : {fmt_mb(auto_stats['buffer_pool_bytes'])} ({auto_stats['buffer_pool_frames']:,} frames)")
@@ -52,11 +52,11 @@ def main():
     # 2. Explicit user override for dedicated analytics nodes
     db = nemo.connect(
         custom_db_name,
-        buffer_pool_mb=128,
+        buffer_pool_mb=512,
         write_buffer_mb=16,
         max_connections=8,
         durability="normal",
-    )
+     min_connections=1)
     with db.connect_sync() as conn:
         conn.execute(
             "CREATE TABLE telemetry (id INT PRIMARY KEY, node INT, cpu DOUBLE, region TEXT);"

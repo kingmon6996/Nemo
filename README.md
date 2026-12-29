@@ -95,43 +95,19 @@ Nemo stores database pages in uniform 4096-byte slotted blocks:
 
 ## Performance & Benchmarks (vs SQLite)
 
-Nemo was benchmarked against SQLite 3 (configured with `PRAGMA journal_mode = WAL` and `PRAGMA synchronous = OFF`) on identical datasets of **500,000 bulk records** and **25,000 single-row writes** across 5 heterogeneous multi-format tables with **16 simultaneous concurrent threads**:
+Use [`benchmarks/benchmark_suite.py`](benchmarks/benchmark_suite.py) to
+generate current local measurements. The suite compares representative Nemo
+and SQLite workloads, measures datatype/API coverage, times all documented
+SQL built-in functions, and audits analytical query latency. Each run writes
+the configuration and measured rates to Markdown reports under
+[`benchmarks/`](benchmarks/).
 
-| Benchmark Dimension / Activity | Nemo (.nm) | SQLite (.db) (WAL Mode) | Speedup / Advantage |
-| :--- | :--- | :--- | :--- |
-| **Pagination & Distinct (`SELECT DISTINCT ... LIMIT`)** | **24,089 queries/s** | **1,914 queries/s** | **Nemo is 12.58x faster** |
-| **Vectorized SIMD Aggregates (`SUM, AVG, MIN, MAX`)** | **10,864 queries/s** | **1,094 queries/s** | **Nemo is 9.93x faster** |
-| **Window Functions (`ROW_NUMBER, RANK OVER ORDER BY`)** | **2,840 ops/s** | **439 ops/s** | **Nemo is 6.47x faster** |
-| **In-Memory Hash Joins (`t1 JOIN t2`)** | **9,202 joins/s** | **1,576 joins/s** | **Nemo is 5.84x faster** |
-| **Compiled Scalar Math (`ABS & ROUND`)** | **13,837 queries/s** | **2,714 queries/s** | **Nemo is 5.10x faster** |
-| **Direct Columnar Extraction API** | **681 ops/s** | **146 ops/s** | **Nemo is 4.66x faster** |
-| **Relational Outer Joins (`LEFT JOIN`)** | **18,038 queries/s** | **3,894 queries/s** | **Nemo is 4.63x faster** |
-| **Document Data Extraction (`JSON_EXTRACT`)** | **8,382 ops/s** | **1,903 ops/s** | **Nemo is 4.41x faster** |
-| **Point Query Lookups (`WHERE id = ?`)** | **205,856 lookups/s** | **61,668 lookups/s** | **Nemo is 3.34x faster** |
-| **Conditional Expressions (`COALESCE & NULLIF`)** | **12,631 queries/s** | **4,005 queries/s** | **Nemo is 3.15x faster** |
-| **Hash-Accelerated Membership (`WHERE col IN (...)`)** | **2,930 queries/s** | **1,288 queries/s** | **Nemo is 2.27x faster** |
-| **Branchless Logic (`CASE WHEN ... THEN ...`)** | **8,907 queries/s** | **4,002 queries/s** | **Nemo is 2.23x faster** |
-| **All-At-Once Concurrency Throughput** | **93,356 ops/s** | **3,764 ops/s** | **Nemo is 24.80x faster** |
-| **Simultaneous Concurrency Lock Errors** | **0 Errors (100% Reliability)** | **4 Lock Collisions** | **Nemo: Zero Collisions** |
-| **Atomic Bulk Popping (FIFO + LIFO)** | **2,667,087 pops/s** | **4,354,604 pops/s** | **Ultra-low latency queues** |
-| **Final Database Disk Space** | **0.00 B (Clean)** | **9.44 MB** | **Instant Clean Reclamation** |
-
-### Recent v0.2.5 Engine Verification (500K Rows, `durability="normal"` vs SQLite `WAL / NORMAL`)
-
-Measured on Windows, Python 3.14.11, auto buffer pool (`512 MB` cap / `16 MB` write buffer), 5-column table (`id INT PRIMARY KEY, user_id INT, amount DOUBLE, status INT, name TEXT`):
-
-| Metric | Nemo 0.2.5 (Post-Phase 4) | SQLite 3.50.4 (`WAL / NORMAL`) |
-| :--- | :--- | :--- |
-| **`executemany()` (500K rows, 10K chunks)** | **532,667 rows/s (0.94s)** | **283,134 rows/s (1.77s)** |
-| **500 Primary Key Lookups (`WHERE id = k`)** | **46.2 ms** | **42.2 ms** |
-| **50 Range Scans (`WHERE id BETWEEN ...`)** | **9.6 ms** | **15.7 ms** |
-| **1,000 `SELECT COUNT(*)`** | **23.7 ms (0.024 ms each)** | — |
-| **Batched `db.flush()` on 500K rows** | **0.89s** | — |
-| **Checkpoint (`db.checkpoint()`)** | **0.09s (WAL 0.000 MB)** | — |
-| **500K Data File (`data.nm`)** | **17.52 MB** (zigzag varint) | — |
-| **200K → 100K after 50% delete + `VACUUM`** | **3.49 MB in 0.68s** | **4.45 MB in 0.95s** |
-
-*For deep architectural details on how Nemo achieves these metrics, read the [Engine Architecture & How It Works Guide](HOW_IT_WORKS.md).*
+The standard Nemo benchmark configuration is
+`buffer_pool_mb=512`, `min_connections=1`, `max_connections=12`, and
+`durability="normal"`. SQLite comparisons use WAL and `synchronous=NORMAL`.
+Results depend on hardware, software versions, data, and durability; the
+generated report is the source for any speedup claim. See
+[`docs/benchmarks.md`](docs/benchmarks.md) for run options and methodology.
 
 ---
 
@@ -309,7 +285,7 @@ All technical documentation is organized in the [`docs/`](docs/) directory and r
 - [Transactions & Concurrency Guide](docs/transactions.md): MVCC snapshot isolation, transaction patterns, autocommit modes, and concurrency benchmarks.
 - [Logging, Diagnostics & Error Hierarchy](docs/logging.md): Query logging configuration, slow query thresholds, parameter masking, and exception trees.
 - [Nemo Python Examples Suite (63 Standalone Scripts)](example/README.md): Master collection of 63 runnable, self-contained examples covering every operational aspect, datatype, SQL function, RAM/VACUUM tuning, and concurrency pattern.
-- [Peak Performance & Concurrency Benchmarks](benchmarks/README.md): Reproducible benchmark suite comparing Nemo with SQLite across 18 key metrics.
+- [Benchmark Suite](benchmarks/README.md): Reproducible SQLite comparisons, datatype/API coverage, built-in SQL function timings, and SQL feature benchmarks with generated reports.
 
 ---
 

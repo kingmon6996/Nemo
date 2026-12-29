@@ -1,87 +1,89 @@
-# Nemo Peak Performance & Concurrency Benchmarks
+# Nemo benchmark suite
 
-This directory and guide document the complete benchmarking methodology, test harness suites, and comparative performance results of **Nemo (.nm)** versus **SQLite (.db)**.
+These scripts benchmark the Python SDK and SQL engine. They use isolated
+temporary database directories, report workload sizes and timings, and check
+result counts or output shapes before recording timings. The default suite
+consolidates generated results in [`docs/benchmarks.md`](../docs/benchmarks.md).
+Pass `--report-dir <path>` to keep separate generated reports. Host and system
+configuration details are omitted; measurements are run-specific, not
+guarantees.
 
----
+## Benchmark programs
 
-## 1. Executive Benchmark Summary (Nemo vs SQLite)
+| Program | Coverage | Results |
+| --- | --- | --- |
+| [`benchmark_nemo_vs_sqlite.py`](benchmark_nemo_vs_sqlite.py) | Compares bulk transactional batched inserts, one-by-one and concurrent prepared inserts; projected/full and columnar scans; primary-key point/range access; predicates and pagination; secondary indexes; joins; aggregates, grouping, distinct, CTEs; JSON/math functions; updates; and deletes against SQLite | [Recorded results](../docs/benchmarks.md#recorded-benchmark-results) |
+| [`benchmark_library_coverage.py`](benchmark_library_coverage.py) | Round-trip insertion and scan of numeric, text, binary, temporal, UUID, collection, JSON, network, bit-string, range, boolean, and NULL values; columnar extraction and `ANALYZE` | [Recorded results](../docs/benchmarks.md#recorded-benchmark-results) |
+| [`benchmark_sql_functions.py`](benchmark_sql_functions.py) | Each function documented in [`docs/sql_functions.md`](../docs/sql_functions.md), including JSON, arrays, dictionaries, strings, math, ranges, temporal, binary, UUID, bitwise, network, sequence, and conditional/type utilities | [Recorded results](../docs/benchmarks.md#recorded-benchmark-results) |
+| [`benchmark_sql_features.py`](benchmark_sql_features.py) | SQL joins, CTE, windows, `DISTINCT`, set operations, prepared inserts, savepoints, UPSERT/RETURNING, indexes, sequences, columnar extraction, query plans, FIFO/LIFO, pools, and async connector operations | [Recorded results](../docs/benchmarks.md#recorded-benchmark-results) |
+| [`benchmark_speedguard.py`](benchmark_speedguard.py) | Batch ingestion, point lookups, FIFO pop, scan baseline, grouping, joins, and union latency | [Recorded results](../docs/benchmarks.md#recorded-benchmark-results) |
+| [`benchmark_suite.py`](benchmark_suite.py) | Runs all five programs and the 20,000-row comparison scenario; records pass/fail for each | [Recorded results](../docs/benchmarks.md#recorded-benchmark-results) |
 
-Tested on **500,000 bulk rows** + **25,000 one-by-one single inserts** across 5 heterogeneous multi-format tables with **16 simultaneous concurrent threads**:
+Historical high-scale scripts remain available:
+[`benchmark_nemo_vs_sqlite_20m.py`](../tests/benchmark_nemo_vs_sqlite_20m.py)
+and
+[`benchmark_datatypes_and_functions_20m.py`](../tests/benchmark_datatypes_and_functions_20m.py).
+They default to 20 million rows and can require substantial disk space and
+runtime. Their timings are separate from the reproducible default suite.
 
-```
-==================================================================================================
-ULTIMATE MULTI-FORMAT & PEAK CONCURRENCY BENCHMARK REPORT (NEMO VS SQLITE)
-==================================================================================================
-Benchmarked Dimension / Metric       | Nemo (.nm)                   | SQLite (.db)                | Verdict / Speedup
---------------------------------------------------------------------------------------------------------------------------
-Total Bulk Rows (5 Tables)           | 500,000                      | 500,000                     | Equal Test Data
-Total One-By-One Rows (5 Tables)     | 25,000                       | 25,000                      | Equal Test Data
-Active Concurrency Threads           | 16                           | 16                          | Equal Contention
-5-Table Bulk Insert (Pure DB) (r/s)  | 31,700,343                   | 447,739                     | Nemo is 70.8x faster
-5-Table Bulk Insert (w/ PyGen) (r/s) | 322,043                      | 183,198                     | Nemo is 1.76x faster
-One-By-One Single Insert (rows/s)    | 255,817                      | 177,385                     | Nemo is 1.44x faster
-5-Table Streaming Fetch (rows/s)     | 2,706,618                    | 468,922                     | Nemo is 5.77x faster
-Point Query (lookups/s)              | 100,125                      | 48,080                      | Nemo is 2.08x faster
-Range Query Scans (ranges/s)         | 18,193                       | 4,944                       | Nemo is 3.68x faster
-Vectorized Aggregates (queries/s)    | 5,409                        | 58                          | Nemo is 93.66x faster
-In-Memory Hash Joins (joins/s)       | 4,542                        | 1,565                       | Nemo is 2.90x faster
-Data Extraction (JSON/Text/Math)     | 4,205                        | 1,589                       | Nemo is 2.65x faster
-Window Functions (ROW_NUMBER/RANK)   | 329                          | 30                          | Nemo is 11.05x faster
-Columnar Data Extraction (ops/s)     | 1,983                        | 13                          | Nemo is 152.75x faster
-Atomic Bulk Popping (pops/s)         | 16,372,507                   | 1,333,529                   | Nemo is 12.28x faster
-All-At-Once Concurrency (ops/s)      | 68,403                       | 2,230                       | Nemo is 30.67x faster
-Concurrency Lock/Busy Errors         | 0                            | 55                          | Nemo 100% Reliability
-5-Table Truncate Time                | 10.74 ms                     | 93.18 ms                    | Nemo is 8.68x faster
-Final Disk Space Used                | 0.00 B                       | 92.71 MB                    | Clean Teardown
-==================================================================================================
-```
+The Nemo-vs-SQLite results group workloads by writes, concurrency, reads,
+indexes, relational operations, analytics, and functions. It checks query
+results against both SQLite and expected rows before publishing timings.
+Bulk batch inserts and repeated reads report medians; engine order alternates
+for bulk trials and each trial uses a fresh table. One-by-one inserts,
+index-build, update, delete, and concurrent-write workloads are single-run
+measurements. The concurrent
+workload uses up to four independent writers against the same table, each
+inserting its own rows in one transaction. Columnar extraction is explicitly
+compared with SQLite row fetching plus Python column transposition. Query
+repetition count is not multiplied into reported throughput. Results report
+the winner per workload without guaranteeing an overall winner; Nemo-only
+APIs without a comparable SQLite operation are covered separately by the
+library-coverage and SQL-feature benchmarks.
+The results state the row limits used for range, filtered, pagination, and
+join workloads; full scans and data mutations use the configured dataset.
 
----
+## Interpreting write results
 
-## 2. Tested Datatypes & Tables
+Nemo's concurrent-writer capability is about allowing multiple transactions
+to make progress; it does not guarantee higher single-writer or per-row
+throughput. MVCC visibility, WAL, and transaction coordination can add work
+that a simple single-writer workload does not need, while SQLite is highly
+optimized for that path. These are possible tradeoffs, not a proven
+explanation for any individual result: the benchmark measures outcomes but
+does not profile internal costs. Read the one-writer, batched, and concurrent
+rows separately, and use the reported numbers rather than assuming Nemo wins.
+A 1,024 MiB Nemo pool trial did not show a reliable write improvement, so the
+comparison remains at 512 MiB. Increasing the pool is not a substitute for
+profiling.
 
-The benchmark runs against five real-world schemas covering **all 30 native SQL datatypes**:
+The 20,000-row scenario is included with the other generated results in
+[`docs/benchmarks.md`](../docs/benchmarks.md#20-000-row-comparison-scenario).
+It uses five alternating bulk-insert trials and reports their medians; it is
+a larger batch-ingest scenario, not a guarantee of a Nemo win.
 
-1. **`omni_records`** (All 30 Datatypes):
-   - `BOOL`, `SMALLINT`, `INT`, `BIGINT`, `REAL`, `DOUBLE`, `DECIMAL`, `CHAR`, `VARCHAR`, `TEXT`, `BYTEA`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL`, `UUID`, `JSON`, `JSONB`, `DICT`, `ARRAY`, `ENUM`, `BIT`, `VARBIT`, `INET`, `CIDR`, `MACADDR`, `RANGE`, `NULL`, and Auto-increment Primary Key `ID`.
-2. **`financial_accounts`**:
-   - Accounts, balances, risk ratings, JSON preferences, active status, creation timestamps.
-3. **`order_book`**:
-   - High-frequency limit order records, symbols, prices, quantities, side flags, account foreign keys.
-4. **`crypto_transactions`**:
-   - Blockchain transactions, tx hash, from/to wallet addresses, token amounts, gas fees, block numbers.
-5. **`iot_telemetry_stream`**:
-   - Sensor IDs, machine names, temperature readings, vibration metrics, JSON metadata, reading timestamps.
+## Run from the repository root
 
----
-
-## 3. How to Run the Benchmark Suites
-
-### Running the Comparative Benchmark (`test.py`)
-To run the automated side-by-side benchmark comparing Nemo with SQLite:
-
-```bash
-# Syntax: python test.py [target_dir] [database_name] [bulk_per_table] [threads] [one_by_one_per_table]
-python test.py dataset peak_bench 100000 16 5000
-```
-
-Parameters:
-- `dataset`: Working directory for temporary test database files.
-- `peak_bench`: Database base name.
-- `100000`: Number of bulk rows per table (500,000 total rows across 5 tables).
-- `16`: Number of simultaneous concurrent worker threads.
-- `5000`: Number of one-by-one single inserts per table (25,000 total individual single writes).
-
-### Running the 20-Million Dataset & 52 SQL Function Suite (`test2.py`)
-To test extreme scale (20,000,000 rows) and verify all 52 built-in SQL functions across 10 functional categories:
-
-```bash
-python test2.py
+```powershell
+python benchmarks\benchmark_suite.py
 ```
 
-Outputs a detailed microsecond execution breakdown for:
-- 20 Million row pure C++ ingestion
-- Schema creation
-- Array vector operations
-- JSON/JSONB path traversal
-- Math, String, Range, Network, Sequence, and Time functions
+This runs the default comparison with 10,000 rows, 1,000-row batches, 1,000
+point lookups, and five timed repetitions; the datatype suite uses 1,000 rows.
+The suite also runs the 20,000-row comparison and consolidates all results and
+statuses in [`docs/benchmarks.md`](../docs/benchmarks.md). If a documented
+function fails, the remaining benchmarks still run, the consolidated results
+record that failure, and the suite exits nonzero.
+
+For a quick smoke run:
+
+```powershell
+python benchmarks\benchmark_suite.py --rows 100 --batch-size 50 --lookups 20 --repeats 1 --coverage-rows 10
+```
+
+Each individual script accepts `--help`. `benchmark_suite.py --report-dir
+<path>` writes separate reports and an index to that directory instead of
+consolidating them into the docs. Individual programs accept `--report <path>`
+for their own output. A function benchmark with any unsupported or invalid
+query prints and records the failure, then exits nonzero rather than treating
+it as a pass.

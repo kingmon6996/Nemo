@@ -50,7 +50,7 @@ def main():
     shutil.rmtree(db_dir, ignore_errors=True)
 
     row_count = 3000
-    db = nemo.connect(DB_NAME, buffer_pool_mb=32, durability="normal")
+    db = nemo.connect(DB_NAME, buffer_pool_mb=512, durability="normal", min_connections=1, max_connections=12)
     with db.connect_sync() as conn:
         conn.execute(
             "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, user TEXT, action TEXT, payload TEXT);"
@@ -79,7 +79,7 @@ def main():
     db.close()
 
     # Reopen and verify all rows survived checkpoint truncation + VACUUM
-    db2 = nemo.connect(DB_NAME, buffer_pool_mb=32, durability="normal")
+    db2 = nemo.connect(DB_NAME, buffer_pool_mb=512, durability="normal", min_connections=1, max_connections=12)
     with db2.connect_sync() as conn:
         reopened_cnt = conn.execute("SELECT COUNT(*) FROM audit_log;").fetchone()[0]
     db2.close()

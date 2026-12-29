@@ -12,14 +12,19 @@ The only entry point for opening a Nemo database.
 import nemo
 
 db = nemo.connect(
-    name: str,
-    buffer_pool_mb: int | None = None,
-    write_buffer_mb: int | None = None,
-    min_connections: int = 1,
-    max_connections: int = 16,
-    durability: str = "full",
+    "mydb",
+    buffer_pool_mb=512,
+    min_connections=1,
+    max_connections=12,
+    durability="normal",
 )
 ```
+
+The code above configures a 512 MB buffer pool. Choose a lower value for
+memory-constrained environments. Use
+`durability="full"` when strict per-commit fsync latency is preferable to the
+group-commit behavior of `"normal"`. Do not use `"off"` when committed data
+must survive a process or machine failure.
 
 ### Parameters
 
@@ -67,25 +72,24 @@ Violations raise `ValueError` with a descriptive message.
 
 ## Examples
 
-### Basic connect
+### Explicit application configuration
 
 ```python
 import nemo
 
-# Creates or opens .nemo/mydb/ in the current working directory
-db = nemo.connect("mydb")
-conn = db.connect_sync()
-conn.execute("CREATE TABLE t (id INT, v TEXT);")
-db.close()
-```
-
-### With buffer pool limit
-
-```python
-import nemo
-
-# Pin the buffer pool to 512 MB
-db = nemo.connect("analytics", buffer_pool_mb=512)
+DB_NAME = "mydb"
+db = nemo.connect(
+    DB_NAME,
+    buffer_pool_mb=512,
+    min_connections=1,
+    max_connections=12,
+    durability="normal",
+)
+try:
+    with db.connect_sync() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS t (id INT, v TEXT);")
+finally:
+    db.close()
 ```
 
 ### Context manager
@@ -93,7 +97,13 @@ db = nemo.connect("analytics", buffer_pool_mb=512)
 ```python
 import nemo
 
-with nemo.connect("production") as db:
+with nemo.connect(
+    "production",
+    buffer_pool_mb=512,
+    min_connections=1,
+    max_connections=12,
+    durability="normal",
+) as db:
     with db.connect_sync() as conn:
         result = conn.execute("SELECT * FROM accounts;")
         for row in result:
@@ -106,7 +116,13 @@ with nemo.connect("production") as db:
 import asyncio, nemo
 
 async def main():
-    with nemo.connect("production") as db:
+    with nemo.connect(
+        "production",
+        buffer_pool_mb=512,
+        min_connections=1,
+        max_connections=12,
+        durability="normal",
+    ) as db:
         async with db.connect_async() as conn:
             result = await conn.execute("SELECT count(*) FROM events;")
             print(await result.fetchone())
@@ -144,7 +160,13 @@ asyncio.run(main())
 ```python
 import nemo
 
-with nemo.connect("production") as db:
+with nemo.connect(
+    "production",
+    buffer_pool_mb=512,
+    min_connections=1,
+    max_connections=12,
+    durability="normal",
+) as db:
     pool = db.create_pool_sync(max_connections=8)
     with pool.acquire() as conn:
         conn.execute("INSERT INTO logs VALUES (?);", ("started",))

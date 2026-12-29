@@ -36,7 +36,7 @@ def main():
 
     db = nemo.connect(
         DB_NAME,
-        buffer_pool_mb=64,
+        buffer_pool_mb=512,
         min_connections=1,
         max_connections=12,
         durability="normal",

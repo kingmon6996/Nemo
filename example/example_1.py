@@ -32,7 +32,7 @@ def main():
     try:
         # 1. Connect to or create a local database (stored in .nemo/example1_crud_demo/)
         print(f"\n[1] Connecting to database '{DB_NAME}'...")
-        with nemo.connect(DB_NAME) as db:
+        with nemo.connect(DB_NAME, buffer_pool_mb=512, min_connections=1, max_connections=12, durability="normal") as db:
             with db.connect_sync() as conn:
 
                 # 2. Create a relational table with constraints and auto-increment

@@ -46,7 +46,7 @@ def main():
     shutil.rmtree(db_dir, ignore_errors=True)
 
     total_rows = 120_000
-    db = nemo.connect(DB_NAME, buffer_pool_mb=64, durability="normal")
+    db = nemo.connect(DB_NAME, buffer_pool_mb=512, durability="normal", min_connections=1, max_connections=12)
     with db.connect_sync() as conn:
         conn.execute(
             "CREATE TABLE ledger (id INT PRIMARY KEY, bucket INT, amount DOUBLE, note TEXT);"
@@ -85,7 +85,7 @@ def main():
     db.close()
 
     # Reopen and verify integrity
-    db2 = nemo.connect(DB_NAME, buffer_pool_mb=64, durability="normal")
+    db2 = nemo.connect(DB_NAME, buffer_pool_mb=512, durability="normal", min_connections=1, max_connections=12)
     with db2.connect_sync() as conn:
         cnt = conn.execute("SELECT COUNT(*) FROM ledger;").fetchone()[0]
         sum_b = conn.execute("SELECT SUM(bucket) FROM ledger;").fetchone()[0]

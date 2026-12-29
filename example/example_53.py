@@ -15,7 +15,7 @@ Demonstrates:
 import os
 import sys
 
-PACKAGE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "package"))
+PACKAGE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "python", "src"))
 if PACKAGE_DIR not in sys.path:
     sys.path.insert(0, PACKAGE_DIR)
 
@@ -29,7 +29,7 @@ def main():
     print("=" * 80)
 
     import shutil; shutil.rmtree(f".nemo/{DB_NAME}", ignore_errors=True)
-    db = nemo.connect(DB_NAME)
+    db = nemo.connect(DB_NAME, buffer_pool_mb=512, min_connections=1, max_connections=12, durability="normal")
     conn = db.connect_sync()
 
     print("\n[1] Creating employee and project schemas...")

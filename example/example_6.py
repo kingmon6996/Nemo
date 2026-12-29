@@ -29,7 +29,7 @@ def main():
     print("   NEMO DATABASE ENGINE — EXAMPLE 6: HIGH-VELOCITY QUEUES (POP)")
     print("=" * 70)
 
-    with nemo.connect(DB_NAME) as db:
+    with nemo.connect(DB_NAME, buffer_pool_mb=512, min_connections=1, max_connections=12, durability="normal") as db:
         with db.connect_sync() as conn:
 
             # 1. Setup job_queue and audit_stack tables

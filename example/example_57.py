@@ -38,7 +38,7 @@ def main():
     # Starts with 1 idle worker and scales dynamically from connections and load.
     db = nemo.connect(
         DB_NAME,
-        buffer_pool_mb=32,
+        buffer_pool_mb=512,
         min_connections=1,
         max_connections=8,
         durability="normal",

@@ -52,7 +52,7 @@ async def main():
 
     # 1. Open Database
     print(f"\n[1] Initializing async connection to database '{DB_NAME}'...")
-    with nemo.connect(DB_NAME) as db:
+    with nemo.connect(DB_NAME, buffer_pool_mb=512, min_connections=1, max_connections=12, durability="normal") as db:
 
         # 2. Setup schema using async connection
         async with db.connect_async() as conn:

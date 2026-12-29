@@ -1,9 +1,7 @@
 # Nemo benchmarks
 
-Use the runnable benchmark programs in [`benchmarks/`](../benchmarks/) rather
-than the historical `test.py` and `test2.py` names. The default suite writes
-current result tables and pass/fail statuses into this document. It omits host
-and system configuration details. Timings are observations, not guarantees.
+Use the runnable benchmark programs in [`benchmarks/`](../benchmarks/). 
+The default suite writes current result tables and pass/fail statuses into this document. It omits host and system configuration details. Timings are observations, not guarantees.
 
 ## Suites
 

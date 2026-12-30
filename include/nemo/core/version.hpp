@@ -10,12 +10,12 @@ namespace nemo {
 
 constexpr int VERSION_MAJOR = 0;
 constexpr int VERSION_MINOR = 2;
-constexpr int VERSION_PATCH = 7;
+constexpr int VERSION_PATCH = 8;
 
 // Storage format version (independent from library version)
 constexpr int STORAGE_FORMAT_VERSION = 2;
 
-// Returns the human-readable library version string (e.g., "0.2.7")
+// Returns the human-readable library version string (e.g., "0.2.8")
 std::string_view version() noexcept;
 
 } // namespace nemo

@@ -28,6 +28,7 @@ Nemo persists data into a `.nemo/<name>/` folder in your current working directo
   - [4. Sequences & Atomic Range Allocation](#4-sequences--atomic-range-allocation)
   - [5. Atomic FIFO & LIFO Popping](#5-atomic-fifo--lifo-popping)
 - [Comprehensive Documentation Index](#comprehensive-documentation-index)
+- [Release Highlights (v0.2.8)](#release-highlights-v028)
 - [Release Highlights (v0.2.7)](#release-highlights-v027)
 - [License](#license)
 
@@ -287,6 +288,17 @@ All technical documentation is organized in the [`docs/`](docs/) directory and r
 - [Logging, Diagnostics & Error Hierarchy](docs/logging.md): Query logging configuration, slow query thresholds, parameter masking, and exception trees.
 - [Nemo Python Examples Suite (63 Standalone Scripts)](example/README.md): Master collection of 63 runnable, self-contained examples covering every operational aspect, datatype, SQL function, RAM/VACUUM tuning, and concurrency pattern.
 - [Benchmark Suite](benchmarks/README.md): Reproducible SQLite comparisons, datatype/API coverage, built-in SQL function timings, and SQL feature benchmarks with generated reports.
+
+---
+
+## Release Highlights (v0.2.8)
+
+`v0.2.8` (December 30, 2026) fixes SQL `UPDATE` parsing, identifier table extraction, `CTE + COUNT(*)` routing, and `example_3.py` strict integer typing, and records fresh full-suite benchmark results:
+
+- **Table Name Extraction**: `extract_table_name()` now enforces word boundaries and statement-prefix precedence (`UPDATE`, `INSERT`, `DELETE`, `SELECT`) so identifiers containing SQL keywords (e.g. `omni_types_table`) never misparse as another table name.
+- **Quote-Aware `UPDATE SET` Parsing**: Strips trailing `;`, splits assignments on commas outside quoted literals (fixing JSON, `ARRAY`, `DICT`, `RANGE`, and `DATE`/`TIME`/`TIMESTAMP`/`UUID` updates), and avoids treating `-`, `+`, `*`, `/` inside quoted strings as arithmetic expressions.
+- **CTE `COUNT(*)` Routing & Cache Eviction**: `execute_sql_subquery()` now routes `count(` queries to `execute_vectorized_aggregates()`, fixing `WITH ... SELECT COUNT(*) FROM cte` across `example_63.py` and `benchmark_sql_features.py`; `CteGuard` also evicts matching `s_agg_plan_cache` entries.
+- **Example Fix & Full-Suite Verification**: Updated `example_3.py` to pass `1024` as an integer for `SMALLINT`. Verified `11/11` `verify/` scripts (`64/64` checks), `6/6` `benchmark_suite.py` programs (`136/136` SQL functions), and all 63 examples (`62/63` in batch + `example_3.py` after fix).
 
 ---
 

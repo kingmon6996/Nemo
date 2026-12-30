@@ -1056,3 +1056,12 @@ The scalar path compiles and produces correct results on any target.
   - Positional `?` parameter binding now runs safely (respecting quoted literals) for `SELECT`, `DELETE`, and `UPDATE`.
 - **Binary Decoding & Real `pop()` (`module.cpp`)**: Returned raw `bytes` for `TypeID::Bytea` in `value_to_py()` and `fast_val_to_py()`; replaced synthetic `"popped_record"` output on non-`paged_only` tables with actual FIFO/LIFO extraction, page row erasure, compaction, and index rebuilds.
 - **Recovery & Metadata (`state_storage.cpp`, `connection.cpp`)**: Allowed loading tables with allocated pages and `0` visible rows (`record_count > 0 && empty_root`) so recovery succeeds after uncommitted transactions flush before process exit; added properly scoped `db_mutex` handling for `sqlite_master` metadata queries.
+
+---
+
+## v0.2.8 SQL Parsing, CTE Aggregation & Example Fixes
+
+- **Word-Boundary Table Extraction (`connection.cpp`)**: Updated `extract_table_name()` so `find_after()` requires a left word boundary and skips matches embedded inside identifiers (e.g. `omni_types_table ` matching `"table "`), and added statement-prefix precedence (`update `, `insert `, `delete `, `select `).
+- **Quote-Aware `UPDATE SET` Parser (`connection.cpp`)**: Trimmed trailing `;` from `set_clause`, replaced raw `std::getline(..., ',')` with a quote/escape-aware splitter (preserving commas inside JSON, `ARRAY`, `DICT`, and `RANGE` literals), and skipped arithmetic operator splitting on quoted string literals.
+- **CTE `COUNT(*)` Routing & Cache Cleanup (`query_engine.hpp`)**: Added `ql.find("count(")` to `execute_sql_subquery()`'s aggregate route so `WITH ... SELECT COUNT(*) FROM cte` evaluates via `execute_vectorized_aggregates()` instead of returning literal `"*"`, and evicted temporary CTE entries from `s_agg_plan_cache` inside `CteGuard`.
+- **Example Fix (`example/example_3.py`)**: Changed `("c_smallint", "1024")` to `("c_smallint", 1024)` to satisfy strict `SMALLINT` casting once `UPDATE` targeted the real `omni_types_table` table.

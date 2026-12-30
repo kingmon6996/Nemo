@@ -76,7 +76,7 @@ def main():
             conn.execute("INSERT INTO omni_types_table (c_bool) VALUES (?);", [True])
             updates = [
                 ("c_tinyint", 42),
-                ("c_smallint", "1024"),
+                ("c_smallint", 1024),
                 ("c_int", 100000),
                 ("c_bigint", 9223372036854775807),
                 ("c_real", 3.14),

@@ -4109,8 +4109,9 @@ inline Result execute_sql_subquery(std::string_view sql, SharedDatabaseState& db
     if (ql.find(" over ") != std::string::npos || ql.find(" over(") != std::string::npos) {
         return execute_window_query(q, db);
     }
-    if (ql.find("sum(") != std::string::npos || ql.find("avg(") != std::string::npos ||
-        ql.find("min(") != std::string::npos || ql.find("max(") != std::string::npos) {
+    if (ql.find("count(") != std::string::npos || ql.find("sum(") != std::string::npos ||
+        ql.find("avg(") != std::string::npos || ql.find("min(") != std::string::npos ||
+        ql.find("max(") != std::string::npos) {
         return execute_vectorized_aggregates(q, db);
     }
     return execute_extraction_query(q, db);
@@ -4192,6 +4193,12 @@ inline Result execute_cte(std::string_view sql, SharedDatabaseState& db) {
                 std::unique_lock<std::shared_mutex> e_lk(s_extraction_cache_mutex);
                 for (auto it = s_extraction_plan_cache.begin(); it != s_extraction_plan_cache.end(); ) {
                     if (to_lower(it->second.tbl_name) == key) it = s_extraction_plan_cache.erase(it);
+                    else ++it;
+                }
+                e_lk.unlock();
+                std::unique_lock<std::shared_mutex> a_lk(s_agg_cache_mutex);
+                for (auto it = s_agg_plan_cache.begin(); it != s_agg_plan_cache.end(); ) {
+                    if (to_lower(it->second.tbl_name) == key) it = s_agg_plan_cache.erase(it);
                     else ++it;
                 }
             }

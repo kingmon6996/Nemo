@@ -166,6 +166,8 @@ SET score = score + ?, doc = json_set(doc, '$.status', 'verified')
 WHERE id = ?;
 ```
 
+> **v0.2.8+**: `UPDATE ... SET` strips trailing semicolons, parses assignments with quote-aware comma splitting (supporting JSON, `ARRAY`, `DICT`, `RANGE`, and temporal/UUID string literals), and enforces column type casting (e.g. pass integer literals rather than quoted strings for `SMALLINT`).
+
 ---
 
 ### `DELETE FROM`

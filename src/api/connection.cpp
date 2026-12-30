@@ -61,25 +61,34 @@ bool query_mentions_table(std::string_view sql, std::string_view table_name) {
 
 std::string extract_table_name(std::string_view sql) {
     auto find_after = [&](std::string_view kw) -> std::string {
-        size_t pos = ifind(sql, kw);
-        if (pos == std::string_view::npos) return "";
-        pos += kw.length();
-        while (pos < sql.length() && (sql[pos] == ' ' || sql[pos] == '\t' || sql[pos] == '\n')) pos++;
-        size_t end = pos;
-        while (end < sql.length() && (std::isalnum(static_cast<unsigned char>(sql[end])) || sql[end] == '_')) end++;
-        if (end > pos) {
-            std::string tok = std::string(sql.substr(pos, end - pos));
-            if (query_engine::to_lower(tok) == "if") {
-                size_t exists_pos = ifind(sql.substr(end), "exists ");
-                if (exists_pos != std::string_view::npos) {
-                    size_t actual_pos = end + exists_pos + 7;
-                    while (actual_pos < sql.length() && (sql[actual_pos] == ' ' || sql[actual_pos] == '\t' || sql[actual_pos] == '\n')) actual_pos++;
-                    size_t actual_end = actual_pos;
-                    while (actual_end < sql.length() && (std::isalnum(static_cast<unsigned char>(sql[actual_end])) || sql[actual_end] == '_')) actual_end++;
-                    if (actual_end > actual_pos) return std::string(sql.substr(actual_pos, actual_end - actual_pos));
-                }
+        size_t search_from = 0;
+        while (search_from < sql.length()) {
+            size_t rel = ifind(sql.substr(search_from), kw);
+            if (rel == std::string_view::npos) return "";
+            size_t pos = search_from + rel;
+            if (pos > 0 && is_identifier_character(sql[pos - 1])) {
+                search_from = pos + 1;
+                continue;
             }
-            return tok;
+            pos += kw.length();
+            while (pos < sql.length() && (sql[pos] == ' ' || sql[pos] == '\t' || sql[pos] == '\n')) pos++;
+            size_t end = pos;
+            while (end < sql.length() && (std::isalnum(static_cast<unsigned char>(sql[end])) || sql[end] == '_')) end++;
+            if (end > pos) {
+                std::string tok = std::string(sql.substr(pos, end - pos));
+                if (query_engine::to_lower(tok) == "if") {
+                    size_t exists_pos = ifind(sql.substr(end), "exists ");
+                    if (exists_pos != std::string_view::npos) {
+                        size_t actual_pos = end + exists_pos + 7;
+                        while (actual_pos < sql.length() && (sql[actual_pos] == ' ' || sql[actual_pos] == '\t' || sql[actual_pos] == '\n')) actual_pos++;
+                        size_t actual_end = actual_pos;
+                        while (actual_end < sql.length() && (std::isalnum(static_cast<unsigned char>(sql[actual_end])) || sql[actual_end] == '_')) actual_end++;
+                        if (actual_end > actual_pos) return std::string(sql.substr(actual_pos, actual_end - actual_pos));
+                    }
+                }
+                return tok;
+            }
+            return "";
         }
         return "";
     };
@@ -88,6 +97,18 @@ std::string extract_table_name(std::string_view sql) {
     if (lowered_sql.starts_with("create table")) {
         std::string created_table = find_after("table ");
         if (!created_table.empty()) return created_table;
+    }
+    if (lowered_sql.starts_with("update ")) {
+        std::string updated_table = find_after("update ");
+        if (!updated_table.empty()) return updated_table;
+    }
+    if (lowered_sql.starts_with("insert ")) {
+        std::string inserted_table = find_after("into ");
+        if (!inserted_table.empty()) return inserted_table;
+    }
+    if (lowered_sql.starts_with("delete ") || lowered_sql.starts_with("select ")) {
+        std::string from_table = find_after("from ");
+        if (!from_table.empty()) return from_table;
     }
 
     std::string tbl = find_after("into ");
@@ -3916,6 +3937,9 @@ nemo::Result<Result> Connection::execute_impl(std::string_view sql, std::span<co
         if (ret_p != std::string::npos) set_end = std::min(set_end, ret_p);
 
         std::string set_clause = query_engine::trim(sql.substr(set_p + 5, set_end - (set_p + 5)));
+        while (!set_clause.empty() && (set_clause.back() == ';' || std::isspace(static_cast<unsigned char>(set_clause.back())))) {
+            set_clause.pop_back();
+        }
 
         struct UpdateAssignment {
             std::size_t target_idx;
@@ -3926,9 +3950,36 @@ nemo::Result<Result> Connection::execute_impl(std::string_view sql, std::span<co
             types::Value operand;
         };
         std::vector<UpdateAssignment> assignments;
-        std::stringstream ss{set_clause};
-        std::string item;
-        while (std::getline(ss, item, ',')) {
+        std::vector<std::string> set_items;
+        {
+            std::string cur;
+            bool in_quote = false;
+            char quote_char = '\0';
+            for (size_t i = 0; i < set_clause.size(); ++i) {
+                char ch = set_clause[i];
+                if (in_quote) {
+                    cur.push_back(ch);
+                    if (ch == quote_char) {
+                        if (i + 1 < set_clause.size() && set_clause[i + 1] == quote_char) {
+                            cur.push_back(set_clause[++i]);
+                        } else {
+                            in_quote = false;
+                        }
+                    }
+                } else if (ch == '\'' || ch == '"') {
+                    in_quote = true;
+                    quote_char = ch;
+                    cur.push_back(ch);
+                } else if (ch == ',') {
+                    set_items.push_back(std::move(cur));
+                    cur.clear();
+                } else {
+                    cur.push_back(ch);
+                }
+            }
+            if (!cur.empty()) set_items.push_back(std::move(cur));
+        }
+        for (const auto& item : set_items) {
             size_t eq_p = item.find('=');
             if (eq_p != std::string::npos) {
                 std::string col_n = query_engine::trim(item.substr(0, eq_p));
@@ -3938,12 +3989,15 @@ nemo::Result<Result> Connection::execute_impl(std::string_view sql, std::span<co
                     UpdateAssignment assignment;
                     assignment.target_idx = c_idx;
 
+                    const bool is_quoted = !val_str.empty() && (val_str.front() == '\'' || val_str.front() == '"');
                     char op = '\0';
-                    for (char candidate : {'+', '-', '*', '/'}) {
-                        size_t op_pos = val_str.find(candidate);
-                        if (op_pos != std::string_view::npos) {
-                            op = candidate;
-                            break;
+                    if (!is_quoted) {
+                        for (char candidate : {'+', '-', '*', '/'}) {
+                            size_t op_pos = val_str.find(candidate);
+                            if (op_pos != std::string_view::npos) {
+                                op = candidate;
+                                break;
+                            }
                         }
                     }
                     if (op != '\0') {

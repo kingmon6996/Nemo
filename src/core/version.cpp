@@ -10,7 +10,7 @@ std::string_view version() noexcept {
     // some template metaprogramming to convert ints to chars at compile time,
     // or just hardcode the string here and ensure they match.
     // Given the constraints, a static string literal is the cleanest approach.
-    return "0.2.7";
+    return "0.2.8";
 }
 
 } // namespace nemo

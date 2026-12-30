@@ -17,6 +17,31 @@ import logging
 import uuid
 from typing import Sequence, Optional, Iterator
 from .logging import conn_logger, txn_logger, pool_logger, QueryContext, get_config
+from .errors import (
+    NemoError, DatabaseError, OperationalError, IntegrityError,
+    ProgrammingError, TransactionError, ConcurrencyError, TimeoutError,
+)
+
+def _reraise_mapped(err: Exception):
+    name = type(err).__name__
+    msg = str(err)
+    if name == "NemoIntegrityError":
+        raise IntegrityError(msg) from err
+    if name == "NemoProgrammingError":
+        raise ProgrammingError(msg) from err
+    if name == "NemoTransactionError":
+        raise TransactionError(msg) from err
+    if name == "NemoConcurrencyError":
+        raise ConcurrencyError(msg) from err
+    if name == "NemoTimeoutError":
+        raise TimeoutError(msg) from err
+    if name == "NemoOperationalError":
+        raise OperationalError(msg) from err
+    if name == "NemoDatabaseError":
+        raise DatabaseError(msg) from err
+    if name == "NemoError":
+        raise NemoError(msg) from err
+    raise err
 
 class SyncResult(Iterator):
     __slots__ = ("_native",)
@@ -154,10 +179,13 @@ class SyncConnection:
             conn_logger.debug(f"Connection acquired", extra={"conn_id": self._id})
 
     def execute(self, sql: str, parameters: Optional[Sequence[object]] = None, timeout: float = 0.0) -> SyncResult:
-        if self._has_logging:
-            with QueryContext("EXECUTE", sql, parameters or (), self._id):
-                return SyncResult(self._native.execute(sql, parameters, timeout))
-        return SyncResult(self._native.execute(sql, parameters, timeout))
+        try:
+            if self._has_logging:
+                with QueryContext("EXECUTE", sql, parameters or (), self._id):
+                    return SyncResult(self._native.execute(sql, parameters, timeout))
+            return SyncResult(self._native.execute(sql, parameters, timeout))
+        except Exception as err:
+            _reraise_mapped(err)
 
     def flush(self):
         if hasattr(self._native, "flush"):

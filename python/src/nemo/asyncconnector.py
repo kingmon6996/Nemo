@@ -18,6 +18,31 @@ import logging
 import uuid
 from typing import Sequence, Optional, AsyncIterator
 from .logging import conn_logger, txn_logger, pool_logger, async_logger, QueryContext, get_config
+from .errors import (
+    NemoError, DatabaseError, OperationalError, IntegrityError,
+    ProgrammingError, TransactionError, ConcurrencyError, TimeoutError,
+)
+
+def _reraise_mapped(err: Exception):
+    name = type(err).__name__
+    msg = str(err)
+    if name == "NemoIntegrityError":
+        raise IntegrityError(msg) from err
+    if name == "NemoProgrammingError":
+        raise ProgrammingError(msg) from err
+    if name == "NemoTransactionError":
+        raise TransactionError(msg) from err
+    if name == "NemoConcurrencyError":
+        raise ConcurrencyError(msg) from err
+    if name == "NemoTimeoutError":
+        raise TimeoutError(msg) from err
+    if name == "NemoOperationalError":
+        raise OperationalError(msg) from err
+    if name == "NemoDatabaseError":
+        raise DatabaseError(msg) from err
+    if name == "NemoError":
+        raise NemoError(msg) from err
+    raise err
 
 class AsyncResult(AsyncIterator):
     def __init__(self, native_result, loop):
@@ -163,6 +188,8 @@ class AsyncConnection:
                     async_logger.debug("Async task cancelled, cancelling native operation")
                 self._native.cancel()
                 raise
+            except Exception as err:
+                _reraise_mapped(err)
 
     async def executemany(self, sql: str, parameters_list: Sequence[Sequence[object]]):
         with QueryContext("EXECUTEMANY_ASYNC", sql, [], self._id, is_async=True):

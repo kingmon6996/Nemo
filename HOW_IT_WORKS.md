@@ -1039,3 +1039,20 @@ The scalar path compiles and produces correct results on any target.
 - `TableData::total_rows` uses `AtomicSizeT` for lock-free `O(1)` unfiltered `SELECT COUNT(*)` outside transactions.
 - `paged_only` tables build a lazy monotonic sparse PK page-range index (`lookup_paged_pk_row()`, `scan_paged_pk_between()`) invalidated via `data_version`, accelerating `WHERE id = N` (including `0`) and `WHERE id BETWEEN lo AND hi`.
 - `executemany()` uses exact-type CPython `fast_py_to_value()`, 16K-row slabbed GIL-released batching, and stack-buffered varint encoding.
+
+---
+
+## v0.2.7 Correctness & Reliability Fixes
+
+- **Exception Mapping (`module.cpp`, `syncconnector.py`, `asyncconnector.py`)**: Added `NativeStatusError` translation in pybind11 and `_reraise_mapped()` in both sync and async connectors so `nemo::Status` failures surface as `nemo.errors.*` (`IntegrityError`, `ProgrammingError`, `TransactionError`, `ConcurrencyError`, `TimeoutError`, `DatabaseError`).
+- **Constraints & Table Lookup (`api_internal.hpp`, `connection.cpp`, `query_engine.hpp`)**: Added `TableData::CheckConstraint`, parsed inline `PRIMARY KEY`, `UNIQUE`, and `CHECK` constraints during `CREATE TABLE`, enforced them plus unique `InMemoryIndex` checks in `push_sql_row`, and switched `SELECT`/`UPDATE`/`DELETE` lookups from `get_or_create_table()` to `get_table()` so missing user tables return `Status::NotFound`.
+- **Query Engine Accuracy (`query_engine.hpp`, `connection.cpp`)**:
+  - `EXPLAIN` now reports `IndexScan using <index_name> on <table>` for matching `InMemoryIndex` equality predicates.
+  - `CASE WHEN` now handles literal comparisons with an empty row.
+  - `execute_hash_join()` materializes full hash-joined rows (preserving duplicate keys and aliases) into a temporary table before delegating `GROUP BY` queries.
+  - `execute_window_query()` parses explicit projections, separates inner window `ORDER BY` from outer `ORDER BY`, and computes `RANK()` with ties.
+  - `execute_cte()` balances parentheses, supports column alias lists, routes inner/outer SQL through `execute_sql_subquery()`, and evicts temporary CTE entries from `s_extraction_plan_cache`.
+  - `execute_set_operation()` strips trailing outer `ORDER BY` (NULLs first) and uses null-aware deduplication keys.
+  - Positional `?` parameter binding now runs safely (respecting quoted literals) for `SELECT`, `DELETE`, and `UPDATE`.
+- **Binary Decoding & Real `pop()` (`module.cpp`)**: Returned raw `bytes` for `TypeID::Bytea` in `value_to_py()` and `fast_val_to_py()`; replaced synthetic `"popped_record"` output on non-`paged_only` tables with actual FIFO/LIFO extraction, page row erasure, compaction, and index rebuilds.
+- **Recovery & Metadata (`state_storage.cpp`, `connection.cpp`)**: Allowed loading tables with allocated pages and `0` visible rows (`record_count > 0 && empty_root`) so recovery succeeds after uncommitted transactions flush before process exit; added properly scoped `db_mutex` handling for `sqlite_master` metadata queries.

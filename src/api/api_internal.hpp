@@ -251,9 +251,19 @@ struct TableData {
         PageID page_id{};
     };
 
+    struct CheckConstraint {
+        std::size_t col_idx{0};
+        std::string op;
+        bool is_numeric{false};
+        double num_value{0.0};
+        std::string str_value;
+    };
+
     std::vector<uint8_t> row_flags;
     AtomicSizeT total_rows{0};
     std::atomic<std::uint64_t> data_version{1};
+    std::vector<std::size_t> unique_col_indices;
+    std::vector<CheckConstraint> check_constraints;
     mutable std::mutex sparse_pk_mutex;
     std::vector<SparsePkPageEntry> sparse_pk_index;
     std::uint64_t sparse_pk_version{0};

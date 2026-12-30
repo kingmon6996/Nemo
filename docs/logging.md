@@ -51,6 +51,8 @@ configure_logging(config)
 
 All exceptions raised by Nemo inherit from the base `NemoError` class.
 
+> **v0.2.7+**: Native C++ `Status` errors raised by `SyncConnection.execute()` and `AsyncConnection.execute()` map directly to the corresponding `nemo.errors.*` subclass below (e.g., duplicate `UNIQUE`/`PRIMARY KEY` → `IntegrityError`, missing table or invalid SQL/constraint syntax → `ProgrammingError`).
+
 ```text
 NemoError (Base exception)
  ├── DatabaseError (General database runtime failures)

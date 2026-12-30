@@ -28,6 +28,7 @@ Nemo persists data into a `.nemo/<name>/` folder in your current working directo
   - [4. Sequences & Atomic Range Allocation](#4-sequences--atomic-range-allocation)
   - [5. Atomic FIFO & LIFO Popping](#5-atomic-fifo--lifo-popping)
 - [Comprehensive Documentation Index](#comprehensive-documentation-index)
+- [Release Highlights (v0.2.7)](#release-highlights-v027)
 - [License](#license)
 
 ---
@@ -286,6 +287,18 @@ All technical documentation is organized in the [`docs/`](docs/) directory and r
 - [Logging, Diagnostics & Error Hierarchy](docs/logging.md): Query logging configuration, slow query thresholds, parameter masking, and exception trees.
 - [Nemo Python Examples Suite (63 Standalone Scripts)](example/README.md): Master collection of 63 runnable, self-contained examples covering every operational aspect, datatype, SQL function, RAM/VACUUM tuning, and concurrency pattern.
 - [Benchmark Suite](benchmarks/README.md): Reproducible SQLite comparisons, datatype/API coverage, built-in SQL function timings, and SQL feature benchmarks with generated reports.
+
+---
+
+## Release Highlights (v0.2.7)
+
+`v0.2.7` (December 30, 2026) is a correctness and reliability patch release aligning engine behavior with the documented SQL and Python SDK contracts:
+
+- **Typed Exceptions**: Native C++ `Status` errors now map to `nemo.errors.*` (`IntegrityError`, `ProgrammingError`, `TransactionError`, `ConcurrencyError`, `TimeoutError`, `DatabaseError`) in both `SyncConnection.execute()` and `AsyncConnection.execute()`.
+- **Constraint & Missing-Table Enforcement**: Inline `PRIMARY KEY`, `UNIQUE`, and `CHECK` constraints are parsed and enforced on insert; unique secondary indexes reject duplicates; querying/modifying nonexistent user tables now raises `ProgrammingError` (`Status::NotFound`).
+- **Binary Round-Trips & Queue Extraction**: `BYTEA`/`BLOB` values return raw `bytes` instead of escaped hex text, and `conn.pop()` performs real FIFO/LIFO row extraction (with index rebuilds and page erasure) on standard tables.
+- **SQL Query Correctness**: Fixed `CASE WHEN` literal evaluation, `JOIN` + `GROUP BY` execution, `RANK()` and explicit window projections, CTE column aliases and subquery routing, null-aware `UNION`/set operations with `ORDER BY` (NULLs first), positional `?` parameter binding in `SELECT`/`UPDATE`/`DELETE`, and `IndexScan` reporting in `EXPLAIN`.
+- **Crash Recovery & Metadata**: Fixed reloading tables with allocated pages and 0 visible rows after uncommitted exits, and served current-database table metadata truthfully for `sqlite_master`.
 
 ---
 

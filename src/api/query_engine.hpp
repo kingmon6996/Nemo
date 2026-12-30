@@ -1083,6 +1083,63 @@ inline std::vector<ColumnMetadata> parse_create_table_columns(std::string_view s
     return cols;
 }
 
+inline void parse_create_table_constraints(
+    std::string_view sql,
+    TableData& tbl
+) {
+    tbl.unique_col_indices.clear();
+    tbl.check_constraints.clear();
+    size_t start = sql.find('(');
+    size_t end = sql.rfind(')');
+    if (start == std::string_view::npos || end == std::string_view::npos || end <= start) return;
+
+    std::string_view body = sql.substr(start + 1, end - start - 1);
+    std::vector<std::string> items = split_expressions(body);
+    for (const auto& raw_item : items) {
+        std::string trimmed = trim(raw_item);
+        if (trimmed.empty()) continue;
+        std::string lower = to_lower(trimmed);
+        if (lower.starts_with("primary key") || lower.starts_with("foreign key") ||
+            lower.starts_with("constraint") || lower.starts_with("unique") || lower.starts_with("check")) {
+            continue;
+        }
+        std::stringstream line_ss{trimmed};
+        std::string col_name;
+        line_ss >> col_name;
+        if (col_name.empty()) continue;
+        std::size_t col_idx = tbl.get_col_idx(col_name);
+        if (col_idx == static_cast<std::size_t>(-1)) continue;
+
+        if (ifind(trimmed, "unique") != std::string_view::npos ||
+            ifind(trimmed, "primary key") != std::string_view::npos) {
+            if (std::find(tbl.unique_col_indices.begin(), tbl.unique_col_indices.end(), col_idx) ==
+                tbl.unique_col_indices.end()) {
+                tbl.unique_col_indices.push_back(col_idx);
+            }
+        }
+
+        size_t chk_p = ifind(trimmed, "check");
+        if (chk_p != std::string_view::npos) {
+            size_t lp = trimmed.find('(', chk_p);
+            size_t rp = trimmed.find(')', lp);
+            if (lp != std::string::npos && rp != std::string::npos && rp > lp) {
+                std::string expr = trim(trimmed.substr(lp + 1, rp - lp - 1));
+                WherePredicate wp;
+                if (parse_single_predicate(expr, wp)) {
+                    TableData::CheckConstraint cc;
+                    std::size_t chk_col = tbl.get_col_idx(wp.column);
+                    cc.col_idx = (chk_col != static_cast<std::size_t>(-1)) ? chk_col : col_idx;
+                    cc.op = wp.op;
+                    cc.is_numeric = wp.is_numeric;
+                    cc.num_value = wp.num_value;
+                    cc.str_value = wp.value;
+                    tbl.check_constraints.push_back(std::move(cc));
+                }
+            }
+        }
+    }
+}
+
 // 3. TABLE STATISTICS COLLECTOR (ANALYZE TABLE)
 
 
@@ -1235,17 +1292,41 @@ inline QueryPlan optimize_query(std::string_view sql, SharedDatabaseState& db) {
         return plan;
     }
 
-    // 3. Point Query on ID / Primary Key
-    if (s.find("where") != std::string::npos && (s.find("id =") != std::string::npos || s.find("id=") != std::string::npos)) {
-        plan.root_operator = "IndexScan";
-        plan.vectorization_mode = "Direct B+ Tree Index Lookup";
-        plan.startup_cost = 1.05;
-        plan.total_cost = 1.05;
-        plan.estimated_rows = 1;
+    // 3. Point Query on ID / Primary Key or Secondary Index
+    if (s.find("where") != std::string::npos) {
+        if (tbl) {
+            WherePredicate wp;
+            if (parse_simple_where(sql, wp) && wp.op == "=" && wp.and_preds.empty() && wp.or_preds.empty()) {
+                std::string tbl_low = to_lower(tbl_name);
+                std::string col_low = to_lower(wp.column);
+                std::shared_ptr<InMemoryIndex> idx_ptr;
+                {
+                    std::shared_lock<std::shared_mutex> db_lk(db.db_mutex);
+                    idx_ptr = db.get_index(tbl_low, col_low);
+                }
+                if (idx_ptr) {
+                    plan.root_operator = "IndexScan";
+                    plan.vectorization_mode = "Secondary Index Lookup (" + idx_ptr->index_name + ")";
+                    plan.startup_cost = 1.05;
+                    plan.total_cost = 1.05;
+                    plan.estimated_rows = 1;
+                    plan.plan_tree.push_back("-> IndexScan using " + idx_ptr->index_name + " on " + tbl_name + " (cost=1.05..1.05 rows=1)");
+                    plan.plan_tree.push_back("    Index Cond: (" + tbl_name + "." + wp.column + " = ?)");
+                    return plan;
+                }
+            }
+        }
+        if (s.find("id =") != std::string::npos || s.find("id=") != std::string::npos) {
+            plan.root_operator = "IndexScan";
+            plan.vectorization_mode = "Direct B+ Tree Index Lookup";
+            plan.startup_cost = 1.05;
+            plan.total_cost = 1.05;
+            plan.estimated_rows = 1;
 
-        plan.plan_tree.push_back("-> IndexScan on " + tbl_name + " (cost=1.05..1.05 rows=1)");
-        plan.plan_tree.push_back("    Index Cond: (" + tbl_name + ".id = ?)");
-        return plan;
+            plan.plan_tree.push_back("-> IndexScan on " + tbl_name + " (cost=1.05..1.05 rows=1)");
+            plan.plan_tree.push_back("    Index Cond: (" + tbl_name + ".id = ?)");
+            return plan;
+        }
     }
 
     // 4. Range Query / Filtered Scan
@@ -1930,9 +2011,13 @@ inline Result execute_vectorized_aggregates(std::string_view sql, SharedDatabase
 
 // 6. IN-MEMORY HASH JOIN ALGORITHM
 
+inline Result execute_group_by_query(std::string_view sql, SharedDatabaseState& db);
+
 inline Result execute_hash_join(std::string_view sql, SharedDatabaseState& db) {
     std::string sql_str(sql);
-    {
+    const std::string sql_low_check = to_lower(sql);
+    const bool has_group_by_in_join = (sql_low_check.find(" group by ") != std::string::npos);
+    if (!has_group_by_in_join) {
         std::shared_lock<std::shared_mutex> c_lk(s_join_cache_mutex);
         auto it = s_join_plan_cache.find(sql_str);
         if (it != s_join_plan_cache.end()) {
@@ -2137,6 +2222,112 @@ inline Result execute_hash_join(std::string_view sql, SharedDatabaseState& db) {
     auto tbl1 = db.get_table(t1_name);
     auto tbl2 = db.get_table(t2_name);
     if (!tbl1 || !tbl2) return create_result(0, false);
+
+    // If this JOIN also includes GROUP BY, materialize the full joined result into a temp
+    // table (preserving table aliases and unqualified column names) and delegate to GROUP BY.
+    if (group_p != std::string::npos) {
+        std::shared_lock<std::shared_mutex> lock1(tbl1->mutex);
+        std::shared_lock<std::shared_mutex> lock2(tbl2->mutex);
+        std::size_t k1_idx_gb = tbl1->get_col_idx(left_key);
+        std::size_t k2_idx_gb = tbl2->get_col_idx(right_key);
+        if (k1_idx_gb == static_cast<std::size_t>(-1)) k1_idx_gb = 0;
+        if (k2_idx_gb == static_cast<std::size_t>(-1)) k2_idx_gb = 0;
+
+        auto tmp_tbl = std::make_shared<TableData>();
+        const std::string tmp_name = "__nemo_join_gb_tmp__";
+        tmp_tbl->name = tmp_name;
+        tmp_tbl->lower_name = tmp_name;
+
+        auto add_col_alias = [&](const std::string& tname, const std::string& talias, const ColumnMetadata& cm, std::size_t idx) {
+            ColumnMetadata out_m = cm;
+            out_m.name = talias + "." + cm.name;
+            out_m.table = tmp_name;
+            tmp_tbl->columns.push_back(out_m);
+            tmp_tbl->column_indices[to_lower(talias + "." + cm.name)] = idx;
+            tmp_tbl->column_indices[to_lower(tname + "." + cm.name)] = idx;
+            if (tmp_tbl->column_indices.find(to_lower(cm.name)) == tmp_tbl->column_indices.end()) {
+                tmp_tbl->column_indices[to_lower(cm.name)] = idx;
+            }
+        };
+        for (std::size_t i = 0; i < tbl1->columns.size(); ++i) {
+            add_col_alias(t1_name, t1_alias, tbl1->columns[i], tmp_tbl->columns.size());
+        }
+        for (std::size_t i = 0; i < tbl2->columns.size(); ++i) {
+            add_col_alias(t2_name, t2_alias, tbl2->columns[i], tmp_tbl->columns.size());
+        }
+
+        std::unordered_multimap<std::string, std::size_t> ht;
+        ht.reserve(tbl2->sample_rows.size());
+        for (std::size_t i = 0; i < tbl2->sample_rows.size(); ++i) {
+            if (!tbl2->is_row_visible(i)) continue;
+            const auto& r2 = tbl2->sample_rows[i];
+            if (k2_idx_gb < r2.size()) ht.emplace(r2[k2_idx_gb].to_string(), i);
+        }
+        std::vector<bool> r2_hit(tbl2->sample_rows.size(), false);
+        const std::vector<types::Value> empty2(tbl2->columns.size(), types::Value());
+        const std::vector<types::Value> empty1(tbl1->columns.size(), types::Value());
+
+        auto emit_pair = [&](const std::vector<types::Value>& r1, const std::vector<types::Value>& r2) {
+            std::vector<types::Value> row;
+            row.reserve(tbl1->columns.size() + tbl2->columns.size());
+            for (std::size_t i = 0; i < tbl1->columns.size(); ++i) {
+                row.push_back(i < r1.size() ? r1[i] : types::Value());
+            }
+            for (std::size_t i = 0; i < tbl2->columns.size(); ++i) {
+                row.push_back(i < r2.size() ? r2[i] : types::Value());
+            }
+            tmp_tbl->push_row(std::move(row), true);
+        };
+
+        for (std::size_t i = 0; i < tbl1->sample_rows.size(); ++i) {
+            if (!tbl1->is_row_visible(i)) continue;
+            const auto& r1 = tbl1->sample_rows[i];
+            if (join_type == JoinType::Cross) {
+                for (std::size_t j = 0; j < tbl2->sample_rows.size(); ++j) {
+                    if (tbl2->is_row_visible(j)) emit_pair(r1, tbl2->sample_rows[j]);
+                }
+                continue;
+            }
+            if (k1_idx_gb >= r1.size()) continue;
+            auto range = ht.equal_range(r1[k1_idx_gb].to_string());
+            bool matched = false;
+            for (auto it = range.first; it != range.second; ++it) {
+                matched = true;
+                r2_hit[it->second] = true;
+                emit_pair(r1, tbl2->sample_rows[it->second]);
+            }
+            if (!matched && (join_type == JoinType::Left || join_type == JoinType::Full)) {
+                emit_pair(r1, empty2);
+            }
+        }
+        if (join_type == JoinType::Right || join_type == JoinType::Full) {
+            for (std::size_t j = 0; j < tbl2->sample_rows.size(); ++j) {
+                if (tbl2->is_row_visible(j) && !r2_hit[j]) emit_pair(empty1, tbl2->sample_rows[j]);
+            }
+        }
+        lock1.unlock();
+        lock2.unlock();
+
+        size_t sel_p_gb = s.find("select ");
+        std::string proj_gb = trim(std::string(sql.substr(sel_p_gb + 7, from_p - (sel_p_gb + 7))));
+        std::string tail_gb = trim(std::string(sql.substr(group_p)));
+        std::string rewritten = "SELECT " + proj_gb + " FROM " + tmp_name + " " + tail_gb;
+
+        {
+            std::unique_lock<std::shared_mutex> wlk(db.db_mutex);
+            db.tables[tmp_name] = tmp_tbl;
+        }
+        struct TempTblGuard {
+            SharedDatabaseState& db;
+            std::string name;
+            ~TempTblGuard() {
+                std::unique_lock<std::shared_mutex> wlk(db.db_mutex);
+                db.tables.erase(name);
+            }
+        } tmp_guard{db, tmp_name};
+
+        return execute_group_by_query(rewritten, db);
+    }
 
     std::shared_lock<std::shared_mutex> lock1(tbl1->mutex);
     std::shared_lock<std::shared_mutex> lock2(tbl2->mutex);
@@ -2437,7 +2628,25 @@ inline types::Value evaluate_scalar_func(
                 WherePredicate wp;
                 std::string fake_sql = "where " + cond_or_val;
                 if (parse_simple_where(fake_sql, wp)) {
-                    matched = eval_predicate(wp, row, tbl, db_state);
+                    if (row.empty() && wp.and_preds.empty() && wp.or_preds.empty()) {
+                        types::Value lv = parse_value_literal(wp.column);
+                        types::Value rv = parse_value_literal(wp.value);
+                        double ld = value_as_double(lv);
+                        double rd = value_as_double(rv);
+                        bool both_num = wp.is_numeric &&
+                            (lv.type() == types::TypeID::BigInt || lv.type() == types::TypeID::Integer ||
+                             lv.type() == types::TypeID::SmallInt || lv.type() == types::TypeID::Double ||
+                             lv.type() == types::TypeID::Real);
+                        if (wp.op == "=") matched = both_num ? (ld == rd) : (lv.to_string() == rv.to_string());
+                        else if (wp.op == "!=") matched = both_num ? (ld != rd) : (lv.to_string() != rv.to_string());
+                        else if (wp.op == "<") matched = both_num ? (ld < rd) : (lv.to_string() < rv.to_string());
+                        else if (wp.op == "<=") matched = both_num ? (ld <= rd) : (lv.to_string() <= rv.to_string());
+                        else if (wp.op == ">") matched = both_num ? (ld > rd) : (lv.to_string() > rv.to_string());
+                        else if (wp.op == ">=") matched = both_num ? (ld >= rd) : (lv.to_string() >= rv.to_string());
+                        else matched = false;
+                    } else {
+                        matched = eval_predicate(wp, row, tbl, db_state);
+                    }
                 }
             }
 
@@ -3654,15 +3863,98 @@ inline Result execute_window_query(std::string_view sql, SharedDatabaseState& db
         try { max_rows = std::stoull(trim(s.substr(limit_p + 6))); } catch (...) {}
     }
 
-    // Extract sort column from "order by <col>"
-    size_t order_p = s.find("order by ");
-    std::string sort_col = "id";
-    bool desc = (s.find("desc") != std::string::npos);
-    if (order_p != std::string_view::npos) {
-        size_t col_start = order_p + 9;
-        size_t col_end = s.find_first_of(" \t\n)", col_start);
-        if (col_end != std::string_view::npos) {
-            sort_col = trim(s.substr(col_start, col_end - col_start));
+    // 2. Parse SELECT list so explicit projections work (e.g. SELECT team, total, RANK() OVER (...))
+    struct WinProj {
+        enum class Kind { Col, RowNum, Rank };
+        Kind kind{Kind::Col};
+        std::size_t col_idx{0};
+        ColumnMetadata meta;
+    };
+    std::vector<WinProj> win_projs;
+    bool has_explicit_proj = false;
+    bool has_rownum = (s.find("row_number()") != std::string::npos);
+    bool has_rank = (s.find("rank()") != std::string::npos);
+    std::string win_order_col;
+    bool win_desc = false;
+
+    size_t sel_p = s.find("select ");
+    if (sel_p != std::string_view::npos && from_p != std::string_view::npos && from_p > sel_p + 7) {
+        std::string_view proj_sv = sql.substr(sel_p + 7, from_p - (sel_p + 7));
+        std::vector<std::string> proj_items = split_expressions(proj_sv);
+        if (!(proj_items.size() == 1 && trim(proj_items[0]) == "*")) {
+            has_explicit_proj = true;
+            for (const auto& pi : proj_items) {
+                std::string p_low = to_lower(trim(pi));
+                if (p_low.find("over") != std::string::npos && p_low.find("rank()") != std::string::npos) {
+                    size_t ob_p = p_low.find("order by ");
+                    if (ob_p != std::string::npos) {
+                        size_t c_start = ob_p + 9;
+                        size_t c_end = p_low.find_first_of(" \t\n)", c_start);
+                        if (c_end == std::string::npos) c_end = p_low.size();
+                        win_order_col = trim(p_low.substr(c_start, c_end - c_start));
+                        win_desc = (p_low.find("desc", c_end) != std::string::npos);
+                    }
+                    ColumnMetadata m; m.name = "rank"; m.type = 4; m.nullable = false; m.table = tbl_name;
+                    win_projs.push_back({WinProj::Kind::Rank, 0, m});
+                } else if (p_low.find("over") != std::string::npos && p_low.find("row_number()") != std::string::npos) {
+                    size_t ob_p = p_low.find("order by ");
+                    if (ob_p != std::string::npos) {
+                        size_t c_start = ob_p + 9;
+                        size_t c_end = p_low.find_first_of(" \t\n)", c_start);
+                        if (c_end == std::string::npos) c_end = p_low.size();
+                        win_order_col = trim(p_low.substr(c_start, c_end - c_start));
+                        win_desc = (p_low.find("desc", c_end) != std::string::npos);
+                    }
+                    ColumnMetadata m; m.name = "row_number"; m.type = 4; m.nullable = false; m.table = tbl_name;
+                    win_projs.push_back({WinProj::Kind::RowNum, 0, m});
+                } else if (trim(p_low) == "*") {
+                    for (std::size_t ci = 0; ci < tbl->columns.size(); ++ci) {
+                        win_projs.push_back({WinProj::Kind::Col, ci, tbl->columns[ci]});
+                    }
+                } else {
+                    std::string col_tok = p_low;
+                    std::string alias;
+                    size_t as_pos = col_tok.find(" as ");
+                    if (as_pos != std::string::npos) {
+                        alias = trim(col_tok.substr(as_pos + 4));
+                        col_tok = trim(col_tok.substr(0, as_pos));
+                    }
+                    std::size_t c_idx = tbl->get_col_idx(col_tok);
+                    if (c_idx != static_cast<std::size_t>(-1)) {
+                        ColumnMetadata m = tbl->columns[c_idx];
+                        if (!alias.empty()) m.name = alias;
+                        win_projs.push_back({WinProj::Kind::Col, c_idx, m});
+                    }
+                }
+            }
+        }
+    }
+
+    std::string sort_col = win_order_col;
+    bool desc = win_desc;
+    if (sort_col.empty()) {
+        size_t order_p = s.find("order by ");
+        sort_col = "id";
+        desc = (s.find("desc") != std::string::npos);
+        if (order_p != std::string_view::npos) {
+            size_t col_start = order_p + 9;
+            size_t col_end = s.find_first_of(" \t\n)", col_start);
+            if (col_end != std::string_view::npos) {
+                sort_col = trim(s.substr(col_start, col_end - col_start));
+            }
+        }
+    }
+
+    std::string outer_order_col;
+    bool outer_desc = false;
+    if (from_p != std::string::npos) {
+        size_t outer_ob = s.find("order by ", from_p);
+        if (outer_ob != std::string::npos) {
+            size_t c_start = outer_ob + 9;
+            size_t c_end = s.find_first_of(" \t\n;)", c_start);
+            if (c_end == std::string::npos) c_end = s.size();
+            outer_order_col = trim(s.substr(c_start, c_end - c_start));
+            outer_desc = to_lower(trim(s.substr(c_end))).starts_with("desc");
         }
     }
 
@@ -3707,39 +3999,76 @@ inline Result execute_window_query(std::string_view sql, SharedDatabaseState& db
     std::vector<std::vector<types::Value>> out_rows;
     out_rows.reserve(row_count);
 
-    bool has_rownum = (s.find("row_number()") != std::string::npos);
-    bool has_rank = (s.find("rank()") != std::string::npos);
-
+    std::vector<std::int64_t> ranks(row_count, 1);
     for (std::size_t i = 0; i < row_count; ++i) {
-        std::vector<types::Value> row = win_rows[indices[i]];
+        if (i == 0) ranks[i] = 1;
+        else if (sort_keys[indices[i]] == sort_keys[indices[i - 1]]) ranks[i] = ranks[i - 1];
+        else ranks[i] = static_cast<std::int64_t>(i + 1);
+    }
+
+    std::vector<ColumnMetadata> cols;
+    if (has_explicit_proj && !win_projs.empty()) {
+        for (const auto& wp : win_projs) cols.push_back(wp.meta);
+        for (std::size_t i = 0; i < row_count; ++i) {
+            const auto& src = win_rows[indices[i]];
+            std::vector<types::Value> row;
+            row.reserve(win_projs.size());
+            for (const auto& wp : win_projs) {
+                if (wp.kind == WinProj::Kind::Col) {
+                    row.push_back(wp.col_idx < src.size() ? src[wp.col_idx] : types::Value());
+                } else if (wp.kind == WinProj::Kind::RowNum) {
+                    row.push_back(types::Value(static_cast<std::int64_t>(i + 1)));
+                } else {
+                    row.push_back(types::Value(ranks[i]));
+                }
+            }
+            out_rows.push_back(std::move(row));
+        }
+    } else {
+        for (std::size_t i = 0; i < row_count; ++i) {
+            std::vector<types::Value> row = win_rows[indices[i]];
+            if (has_rownum) row.push_back(types::Value(static_cast<std::int64_t>(i + 1)));
+            if (has_rank) row.push_back(types::Value(ranks[i]));
+            out_rows.push_back(std::move(row));
+        }
+        cols = tbl->columns;
         if (has_rownum) {
-            row.push_back(types::Value(static_cast<std::int64_t>(i + 1)));
+            ColumnMetadata m; m.name = "row_number"; m.type = 4; m.nullable = false; m.table = tbl_name;
+            cols.push_back(m);
         }
         if (has_rank) {
-            row.push_back(types::Value(static_cast<std::int64_t>(i + 1)));
+            ColumnMetadata m; m.name = "rank"; m.type = 4; m.nullable = false; m.table = tbl_name;
+            cols.push_back(m);
         }
-        out_rows.push_back(std::move(row));
     }
 
-    std::vector<ColumnMetadata> cols = tbl->columns;
-    if (has_rownum) {
-        ColumnMetadata m;
-        m.name = "row_number";
-        m.type = 4; // BIGINT
-        m.nullable = false;
-        m.table = tbl_name;
-        cols.push_back(m);
-    }
-    if (has_rank) {
-        ColumnMetadata m;
-        m.name = "rank";
-        m.type = 4;
-        m.nullable = false;
-        m.table = tbl_name;
-        cols.push_back(m);
+    if (!outer_order_col.empty()) {
+        std::size_t out_ord_idx = static_cast<std::size_t>(-1);
+        for (std::size_t c = 0; c < cols.size(); ++c) {
+            if (to_lower(cols[c].name) == outer_order_col) { out_ord_idx = c; break; }
+        }
+        if (out_ord_idx != static_cast<std::size_t>(-1)) {
+            std::stable_sort(out_rows.begin(), out_rows.end(), [&](const auto& a, const auto& b) {
+                const types::Value& va = out_ord_idx < a.size() ? a[out_ord_idx] : types::Value();
+                const types::Value& vb = out_ord_idx < b.size() ? b[out_ord_idx] : types::Value();
+                if (va.is_null() && vb.is_null()) return false;
+                if (va.is_null()) return !outer_desc;
+                if (vb.is_null()) return outer_desc;
+                auto is_num = [](const types::Value& v) {
+                    return v.type() == types::TypeID::Integer || v.type() == types::TypeID::BigInt ||
+                           v.type() == types::TypeID::SmallInt || v.type() == types::TypeID::Double ||
+                           v.type() == types::TypeID::Real;
+                };
+                if (is_num(va) && is_num(vb)) {
+                    double da = value_as_double(va), dbv = value_as_double(vb);
+                    return outer_desc ? (da > dbv) : (da < dbv);
+                }
+                return outer_desc ? (va.to_string() > vb.to_string()) : (va.to_string() < vb.to_string());
+            });
+        }
     }
 
-    {
+    if (!has_explicit_proj && outer_order_col.empty()) {
         std::unique_lock<std::shared_mutex> c_lk(s_window_cache_mutex);
         CachedWindowPlan cwp;
         cwp.tbl_name = tbl_name;
@@ -3757,25 +4086,72 @@ inline Result execute_window_query(std::string_view sql, SharedDatabaseState& db
 // 9. COMMON TABLE EXPRESSIONS (CTE - WITH ... AS ... SELECT ...)
 
 inline Result execute_group_by_query(std::string_view sql, SharedDatabaseState& db);
+inline Result execute_set_operation(std::string_view sql, SharedDatabaseState& db);
+
+inline Result execute_sql_subquery(std::string_view sql, SharedDatabaseState& db) {
+    std::string q = trim(sql);
+    while (!q.empty() && (q.back() == ';' || std::isspace(static_cast<unsigned char>(q.back())))) {
+        q.pop_back();
+    }
+    std::string ql = to_lower(q);
+    if (ql.find(" union ") != std::string::npos ||
+        ql.find(" union all ") != std::string::npos ||
+        ql.find(" intersect ") != std::string::npos ||
+        ql.find(" except ") != std::string::npos) {
+        return execute_set_operation(q, db);
+    }
+    if (ql.find(" join ") != std::string::npos) {
+        return execute_hash_join(q, db);
+    }
+    if (ql.find(" group by ") != std::string::npos) {
+        return execute_group_by_query(q, db);
+    }
+    if (ql.find(" over ") != std::string::npos || ql.find(" over(") != std::string::npos) {
+        return execute_window_query(q, db);
+    }
+    if (ql.find("sum(") != std::string::npos || ql.find("avg(") != std::string::npos ||
+        ql.find("min(") != std::string::npos || ql.find("max(") != std::string::npos) {
+        return execute_vectorized_aggregates(q, db);
+    }
+    return execute_extraction_query(q, db);
+}
 
 inline Result execute_cte(std::string_view sql, SharedDatabaseState& db) {
     std::string s = to_lower(sql);
     size_t with_p = s.find("with ");
     size_t as_p = s.find(" as ");
-    size_t paren_open = s.find('(', as_p);
-    size_t paren_close = s.find(')', paren_open);
-
-    if (with_p == std::string_view::npos || as_p == std::string_view::npos || 
-        paren_open == std::string_view::npos || paren_close == std::string_view::npos) {
+    if (with_p == std::string_view::npos || as_p == std::string_view::npos || as_p <= with_p + 5) {
         return create_result(0, false);
     }
 
-    std::string cte_name = trim(s.substr(with_p + 5, as_p - (with_p + 5)));
+    size_t paren_open = s.find('(', as_p);
+    if (paren_open == std::string_view::npos) return create_result(0, false);
+
+    int depth = 1;
+    size_t paren_close = paren_open + 1;
+    while (paren_close < sql.size() && depth > 0) {
+        if (sql[paren_close] == '(') ++depth;
+        else if (sql[paren_close] == ')') --depth;
+        if (depth > 0) ++paren_close;
+    }
+    if (depth != 0) return create_result(0, false);
+
+    std::string cte_header = trim(sql.substr(with_p + 5, as_p - (with_p + 5)));
+    std::string cte_name = cte_header;
+    std::vector<std::string> cte_col_aliases;
+    size_t alias_lp = cte_header.find('(');
+    if (alias_lp != std::string::npos) {
+        size_t alias_rp = cte_header.rfind(')');
+        cte_name = trim(cte_header.substr(0, alias_lp));
+        if (alias_rp != std::string::npos && alias_rp > alias_lp) {
+            cte_col_aliases = split_expressions(cte_header.substr(alias_lp + 1, alias_rp - alias_lp - 1));
+        }
+    }
+
     std::string inner_sql = trim(sql.substr(paren_open + 1, paren_close - (paren_open + 1)));
     std::string outer_sql = trim(sql.substr(paren_close + 1));
 
-    // Execute inner query to populate temporary table
-    Result inner_res = execute_extraction_query(inner_sql, db);
+    Result inner_res = execute_sql_subquery(inner_sql, db);
     auto* impl = inner_res.get_impl();
 
     if (impl) {
@@ -3786,7 +4162,11 @@ inline Result execute_cte(std::string_view sql, SharedDatabaseState& db) {
         cte_tbl->name = cte_name;
         cte_tbl->lower_name = cte_key;
         cte_tbl->columns = impl->columns;
+        for (size_t i = 0; i < cte_col_aliases.size() && i < cte_tbl->columns.size(); ++i) {
+            cte_tbl->columns[i].name = trim(cte_col_aliases[i]);
+        }
         cte_tbl->sample_rows = impl->rows;
+        cte_tbl->row_flags.assign(cte_tbl->sample_rows.size(), 0x01);
         cte_tbl->total_rows = impl->rows.size();
         for (size_t i = 0; i < cte_tbl->columns.size(); ++i) {
             cte_tbl->column_indices[to_lower(cte_tbl->columns[i].name)] = i;
@@ -3809,6 +4189,11 @@ inline Result execute_cte(std::string_view sql, SharedDatabaseState& db) {
                 std::unique_lock<std::shared_mutex> db_lk(db.db_mutex);
                 if (had_prev) db.tables[key] = prev;
                 else db.tables.erase(key);
+                std::unique_lock<std::shared_mutex> e_lk(s_extraction_cache_mutex);
+                for (auto it = s_extraction_plan_cache.begin(); it != s_extraction_plan_cache.end(); ) {
+                    if (to_lower(it->second.tbl_name) == key) it = s_extraction_plan_cache.erase(it);
+                    else ++it;
+                }
             }
         } guard{db, cte_key, std::move(prev_tbl), had_prev};
 
@@ -3816,21 +4201,8 @@ inline Result execute_cte(std::string_view sql, SharedDatabaseState& db) {
             outer_sql.pop_back();
         }
         std::string outer_low = to_lower(outer_sql);
-        if (outer_low.find(" join ") != std::string::npos) {
-            return execute_hash_join(outer_sql, db);
-        }
-        if (outer_low.find(" group by ") != std::string::npos) {
-            return execute_group_by_query(outer_sql, db);
-        }
-        if (outer_low.find(" over ") != std::string::npos || outer_low.find(" over(") != std::string::npos) {
-            return execute_window_query(outer_sql, db);
-        }
-        if (outer_low.find("sum(") != std::string::npos || outer_low.find("avg(") != std::string::npos ||
-            outer_low.find("min(") != std::string::npos || outer_low.find("max(") != std::string::npos ||
-            (outer_low.find("count(") != std::string::npos && outer_low.find(" where ") == std::string::npos)) {
-            return execute_vectorized_aggregates(outer_sql, db);
-        }
-        if (outer_low.find("count(") != std::string::npos && outer_low.find(" where ") != std::string::npos) {
+        if (outer_low.find("count(") != std::string::npos && outer_low.find(" where ") != std::string::npos &&
+            outer_low.find(" union ") == std::string::npos && outer_low.find(" group by ") == std::string::npos) {
             WherePredicate wp;
             std::int64_t cnt = 0;
             if (parse_simple_where(outer_sql, wp)) {
@@ -3847,7 +4219,7 @@ inline Result execute_cte(std::string_view sql, SharedDatabaseState& db) {
             col.table = cte_name;
             return create_result(0, true, {col}, {{types::Value(cnt)}}, 1, true);
         }
-        return execute_extraction_query(outer_sql, db);
+        return execute_sql_subquery(outer_sql, db);
     }
 
     return create_result(0, false);
@@ -4775,17 +5147,59 @@ inline Result execute_set_operation(std::string_view sql, SharedDatabaseState& d
 
 
 
-    Result left_res = execute_extraction_query(left_sql, db);
+    // Separate trailing ORDER BY from right_sql so it sorts the full combined set operation
+    std::string order_by_col;
+    bool order_desc = false;
+    {
+        std::string r_low = to_lower(right_sql);
+        size_t ob_p = r_low.rfind(" order by ");
+        if (ob_p != std::string::npos) {
+            std::string ob_clause = trim(r_low.substr(ob_p + 10));
+            right_sql = trim(right_sql.substr(0, ob_p));
+            size_t sp = ob_clause.find_first_of(" \t\n;");
+            if (sp != std::string::npos) {
+                order_by_col = trim(ob_clause.substr(0, sp));
+                order_desc = trim(ob_clause.substr(sp)).starts_with("desc");
+            } else {
+                order_by_col = ob_clause;
+            }
+        }
+    }
+
+    Result left_res = execute_sql_subquery(left_sql, db);
 
     auto* left_impl = left_res.get_impl();
-    if (!left_impl) return execute_extraction_query(right_sql, db);
+    if (!left_impl) return execute_sql_subquery(right_sql, db);
 
-    // For UNION ALL: stream left results directly into combined, then append right.
-    // This avoids a double shared_lock acquisition and reduces result vector allocations.
+    auto apply_set_order = [&](const std::vector<ColumnMetadata>& c_meta, std::vector<std::vector<types::Value>>& out) {
+        if (order_by_col.empty() || out.size() <= 1) return;
+        std::size_t ord_idx = 0;
+        for (std::size_t ci = 0; ci < c_meta.size(); ++ci) {
+            if (to_lower(c_meta[ci].name) == order_by_col) { ord_idx = ci; break; }
+        }
+        std::stable_sort(out.begin(), out.end(), [&](const auto& a, const auto& b) {
+            const types::Value& va = ord_idx < a.size() ? a[ord_idx] : types::Value();
+            const types::Value& vb = ord_idx < b.size() ? b[ord_idx] : types::Value();
+            if (va.is_null() && vb.is_null()) return false;
+            if (va.is_null()) return !order_desc;
+            if (vb.is_null()) return order_desc;
+            auto is_num = [](const types::Value& v) {
+                return v.type() == types::TypeID::Integer || v.type() == types::TypeID::BigInt ||
+                       v.type() == types::TypeID::SmallInt || v.type() == types::TypeID::Double ||
+                       v.type() == types::TypeID::Real;
+            };
+            if (is_num(va) && is_num(vb)) {
+                double da = value_as_double(va), dbv = value_as_double(vb);
+                return order_desc ? (da > dbv) : (da < dbv);
+            }
+            return order_desc ? (va.to_string() > vb.to_string()) : (va.to_string() < vb.to_string());
+        });
+    };
+
     if (op == SetOp::UnionAll) {
         std::vector<ColumnMetadata> cols = left_impl->columns;
         std::vector<std::vector<types::Value>> combined = std::move(left_impl->rows);
-        Result right_res = execute_extraction_query(right_sql, db);
+        Result right_res = execute_sql_subquery(right_sql, db);
         auto* right_impl = right_res.get_impl();
         if (right_impl && !right_impl->rows.empty()) {
             combined.reserve(combined.size() + right_impl->rows.size());
@@ -4793,61 +5207,54 @@ inline Result execute_set_operation(std::string_view sql, SharedDatabaseState& d
                 std::make_move_iterator(right_impl->rows.begin()),
                 std::make_move_iterator(right_impl->rows.end()));
         }
+        apply_set_order(cols, combined);
         std::size_t total = combined.size();
         return create_result(0, true, std::move(cols), std::move(combined), total, true);
     }
 
-    Result right_res = execute_extraction_query(right_sql, db);
+    Result right_res = execute_sql_subquery(right_sql, db);
     auto* right_impl = right_res.get_impl();
     if (!right_impl) return left_res;
 
     std::vector<ColumnMetadata> cols = left_impl->columns;
     std::vector<std::vector<types::Value>> combined;
 
+    auto row_dedup_key = [](const std::vector<types::Value>& r) {
+        std::string key;
+        for (const auto& v : r) {
+            if (v.is_null()) key += "\x01NULL\x1F";
+            else key += "\x02" + v.to_string() + "\x1F";
+        }
+        return key;
+    };
+
     if (op == SetOp::Union) {
         std::unordered_set<std::string> seen;
         for (const auto& r : left_impl->rows) {
-            std::string key;
-            for (const auto& v : r) key += v.to_string() + "\x1F";
-            if (seen.insert(key).second) combined.push_back(r);
+            if (seen.insert(row_dedup_key(r)).second) combined.push_back(r);
         }
         for (const auto& r : right_impl->rows) {
-            std::string key;
-            for (const auto& v : r) key += v.to_string() + "\x1F";
-            if (seen.insert(key).second) combined.push_back(r);
+            if (seen.insert(row_dedup_key(r)).second) combined.push_back(r);
         }
     } else if (op == SetOp::Intersect) {
         std::unordered_set<std::string> right_set;
-        for (const auto& r : right_impl->rows) {
-            std::string key;
-            for (const auto& v : r) key += v.to_string() + "\x1F";
-            right_set.insert(key);
-        }
+        for (const auto& r : right_impl->rows) right_set.insert(row_dedup_key(r));
         std::unordered_set<std::string> emitted;
         for (const auto& r : left_impl->rows) {
-            std::string key;
-            for (const auto& v : r) key += v.to_string() + "\x1F";
-            if (right_set.count(key) && emitted.insert(key).second) {
-                combined.push_back(r);
-            }
+            std::string key = row_dedup_key(r);
+            if (right_set.count(key) && emitted.insert(key).second) combined.push_back(r);
         }
     } else if (op == SetOp::Except) {
         std::unordered_set<std::string> right_set;
-        for (const auto& r : right_impl->rows) {
-            std::string key;
-            for (const auto& v : r) key += v.to_string() + "\x1F";
-            right_set.insert(key);
-        }
+        for (const auto& r : right_impl->rows) right_set.insert(row_dedup_key(r));
         std::unordered_set<std::string> emitted;
         for (const auto& r : left_impl->rows) {
-            std::string key;
-            for (const auto& v : r) key += v.to_string() + "\x1F";
-            if (!right_set.count(key) && emitted.insert(key).second) {
-                combined.push_back(r);
-            }
+            std::string key = row_dedup_key(r);
+            if (!right_set.count(key) && emitted.insert(key).second) combined.push_back(r);
         }
     }
 
+    apply_set_order(cols, combined);
     return create_result(0, true, std::move(cols), std::move(combined), combined.size(), true);
 }
 

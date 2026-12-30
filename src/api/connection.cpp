@@ -1547,6 +1547,68 @@ nemo::Result<Result> Connection::execute_impl(std::string_view sql, std::span<co
         if (m_impl->in_transaction) {
             m_impl->track_pending_table(table, table->total_rows);
         }
+
+        // Enforce CHECK constraints before writing to pages
+        for (const auto& cc : table->check_constraints) {
+            if (cc.col_idx >= row.size() || row[cc.col_idx].is_null()) continue;
+            const auto& v = row[cc.col_idx];
+            bool ok = true;
+            if (cc.is_numeric) {
+                double dv = query_engine::value_as_double(v);
+                if (cc.op == "=") ok = (dv == cc.num_value);
+                else if (cc.op == "!=") ok = (dv != cc.num_value);
+                else if (cc.op == "<") ok = (dv < cc.num_value);
+                else if (cc.op == "<=") ok = (dv <= cc.num_value);
+                else if (cc.op == ">") ok = (dv > cc.num_value);
+                else if (cc.op == ">=") ok = (dv >= cc.num_value);
+            } else {
+                std::string sv = v.to_string();
+                if (cc.op == "=") ok = (sv == cc.str_value);
+                else if (cc.op == "!=") ok = (sv != cc.str_value);
+                else if (cc.op == "<") ok = (sv < cc.str_value);
+                else if (cc.op == "<=") ok = (sv <= cc.str_value);
+                else if (cc.op == ">") ok = (sv > cc.str_value);
+                else if (cc.op == ">=") ok = (sv >= cc.str_value);
+            }
+            if (!ok) {
+                NEMO_LOG_ERROR("Constraint", "CHECK constraint violation on table " + table->name);
+                return nemo::Status::InvalidArgument;
+            }
+        }
+
+        // Enforce inline UNIQUE / PRIMARY KEY constraints and unique secondary indexes
+        if (!table->unique_col_indices.empty() && !table->paged_only) {
+            for (std::size_t uci : table->unique_col_indices) {
+                if (uci >= row.size() || row[uci].is_null()) continue;
+                const auto& candidate = row[uci];
+                for (std::size_t ri = 0; ri < table->sample_rows.size(); ++ri) {
+                    if (!table->is_row_visible(ri)) continue;
+                    const auto& existing = table->sample_rows[ri];
+                    if (uci < existing.size() && !existing[uci].is_null() &&
+                        existing[uci] == candidate) {
+                        NEMO_LOG_ERROR("Constraint", "UNIQUE constraint violation on table " + table->name);
+                        return nemo::Status::AlreadyExists;
+                    }
+                }
+            }
+        }
+        if (!m_impl->shared_state->indexes.empty()) {
+            const std::string tbl_low_chk = !table->lower_name.empty()
+                ? table->lower_name
+                : query_engine::to_lower(table->name);
+            for (const auto& [_, idx_ptr] : m_impl->shared_state->indexes) {
+                if (!idx_ptr || !idx_ptr->is_unique || idx_ptr->table_name != tbl_low_chk) continue;
+                if (idx_ptr->col_idx >= row.size() || row[idx_ptr->col_idx].is_null()) continue;
+                auto existing = idx_ptr->lookup(row[idx_ptr->col_idx]);
+                for (std::size_t ri : existing) {
+                    if (table->paged_only || (ri < table->sample_rows.size() && table->is_row_visible(ri))) {
+                        NEMO_LOG_ERROR("Constraint", "UNIQUE index violation: " + idx_ptr->index_name);
+                        return nemo::Status::AlreadyExists;
+                    }
+                }
+            }
+        }
+
         table->ensure_layout();
         auto encoded_res = state_storage::serialize_table_row_fast(*table, row);
         if (!encoded_res) return encoded_res.error();
@@ -2295,26 +2357,129 @@ nemo::Result<Result> Connection::execute_impl(std::string_view sql, std::span<co
     bool is_delete = (first_c == 'd');
     bool is_update = (first_c == 'u');
 
+    // Bind positional '?' parameters into SELECT/DELETE/UPDATE SQL safely
+    std::string bound_sql_storage;
+    if ((is_select || is_delete || is_update) && !parameters.empty() && sql.find('?') != std::string_view::npos) {
+        bound_sql_storage.reserve(sql.size() + parameters.size() * 16);
+        std::size_t param_idx = 0;
+        bool in_quote = false;
+        char q_char = '\0';
+        for (std::size_t k = 0; k < sql.size(); ++k) {
+            char ch = sql[k];
+            if (!in_quote && (ch == '\'' || ch == '"')) {
+                in_quote = true;
+                q_char = ch;
+                bound_sql_storage.push_back(ch);
+            } else if (in_quote && ch == q_char) {
+                in_quote = false;
+                bound_sql_storage.push_back(ch);
+            } else if (!in_quote && ch == '?' && param_idx < parameters.size()) {
+                const auto& pv = parameters[param_idx++];
+                if (pv.is_null()) {
+                    bound_sql_storage += "NULL";
+                } else if (pv.type() == types::TypeID::Boolean) {
+                    bound_sql_storage += pv.get<bool>() ? "TRUE" : "FALSE";
+                } else if (pv.type() == types::TypeID::SmallInt ||
+                           pv.type() == types::TypeID::Integer ||
+                           pv.type() == types::TypeID::BigInt ||
+                           pv.type() == types::TypeID::Real ||
+                           pv.type() == types::TypeID::Double ||
+                           pv.type() == types::TypeID::Numeric) {
+                    bound_sql_storage += pv.to_string();
+                } else {
+                    std::string sv = pv.to_string();
+                    bound_sql_storage.push_back('\'');
+                    for (char sc : sv) {
+                        if (sc == '\'') bound_sql_storage += "''";
+                        else bound_sql_storage.push_back(sc);
+                    }
+                    bound_sql_storage.push_back('\'');
+                }
+            } else {
+                bound_sql_storage.push_back(ch);
+            }
+        }
+        sql = bound_sql_storage;
+    }
+
     std::string tbl_name = extract_table_name(sql);
+    const std::string tbl_name_low = query_engine::to_lower(tbl_name);
+    if (is_select && tbl_name_low == "sqlite_master") {
+        auto meta_tbl = std::make_shared<TableData>();
+        meta_tbl->name = "sqlite_master";
+        meta_tbl->lower_name = "sqlite_master";
+        meta_tbl->columns = {
+            {"type", static_cast<int>(types::TypeID::Text), false, "sqlite_master", false, ""},
+            {"name", static_cast<int>(types::TypeID::Text), false, "sqlite_master", false, ""},
+            {"tbl_name", static_cast<int>(types::TypeID::Text), false, "sqlite_master", false, ""},
+            {"rootpage", static_cast<int>(types::TypeID::BigInt), false, "sqlite_master", false, ""},
+            {"sql", static_cast<int>(types::TypeID::Text), true, "sqlite_master", false, ""},
+        };
+        for (std::size_t c = 0; c < meta_tbl->columns.size(); ++c) {
+            meta_tbl->column_indices[meta_tbl->columns[c].name] = c;
+        }
+        {
+            std::shared_lock<std::shared_mutex> db_lk(m_impl->shared_state->db_mutex);
+            for (const auto& [tname, tptr] : m_impl->shared_state->tables) {
+                if (!tptr) continue;
+                meta_tbl->push_row({
+                    types::Value(std::string("table"), types::TypeID::Text),
+                    types::Value(tptr->name, types::TypeID::Text),
+                    types::Value(tptr->name, types::TypeID::Text),
+                    types::Value(static_cast<std::int64_t>(tptr->storage_root_page.value())),
+                    types::Value(std::string(""), types::TypeID::Text),
+                }, true);
+            }
+        }
+        {
+            std::unique_lock<std::shared_mutex> wlk(m_impl->shared_state->db_mutex);
+            m_impl->shared_state->tables["sqlite_master"] = meta_tbl;
+        }
+        struct MasterGuard {
+            SharedDatabaseState& st;
+            ~MasterGuard() {
+                std::unique_lock<std::shared_mutex> lk(st.db_mutex);
+                st.tables.erase("sqlite_master");
+            }
+        } mguard{*m_impl->shared_state};
+        return query_engine::execute_extraction_query(sql, *m_impl->shared_state);
+    }
+
     std::shared_ptr<TableData> tbl = nullptr;
     if (is_insert && !m_impl->cached_insert_table_name.empty() && m_impl->cached_insert_table_name == tbl_name) {
         tbl = m_impl->cached_insert_table;
     } else if (is_select || is_delete || is_update) {
-        // Per-connection table cache: avoids db_mutex on hot concurrent paths
         auto sel_cache_it = m_impl->select_table_cache.find(tbl_name);
         if (sel_cache_it != m_impl->select_table_cache.end()) {
             tbl = sel_cache_it->second;
         } else {
             std::shared_lock<std::shared_mutex> v_lk(m_impl->shared_state->db_mutex);
-            if (m_impl->shared_state->views.find(query_engine::to_lower(tbl_name)) == m_impl->shared_state->views.end()) {
-                v_lk.unlock();
-                tbl = m_impl->shared_state->get_or_create_table(tbl_name);
-                m_impl->select_table_cache[tbl_name] = tbl;
+            const bool is_view = m_impl->shared_state->views.find(tbl_name_low) != m_impl->shared_state->views.end();
+            v_lk.unlock();
+            if (!is_view) {
+                tbl = m_impl->shared_state->get_table(tbl_name);
+                if (tbl) {
+                    m_impl->select_table_cache[tbl_name] = tbl;
+                } else {
+                    const std::string lower_check = query_engine::to_lower(sql);
+                    const bool is_dual = is_select && (lower_check.find("from ") == std::string::npos);
+                    const bool is_special = is_select && (
+                        lower_check.find(" union ") != std::string::npos ||
+                        lower_check.find(" intersect ") != std::string::npos ||
+                        lower_check.find(" except ") != std::string::npos ||
+                        lower_check.find(" join ") != std::string::npos ||
+                        lower_check.find("nextval(") != std::string::npos ||
+                        lower_check.find("currval(") != std::string::npos ||
+                        lower_check.find("nextval_range(") != std::string::npos);
+                    if (!is_dual && !is_special) {
+                        return Status::NotFound;
+                    }
+                }
             }
         }
     } else {
         std::shared_lock<std::shared_mutex> v_lk(m_impl->shared_state->db_mutex);
-        if (m_impl->shared_state->views.find(query_engine::to_lower(tbl_name)) == m_impl->shared_state->views.end()) {
+        if (m_impl->shared_state->views.find(tbl_name_low) == m_impl->shared_state->views.end()) {
             v_lk.unlock();
             tbl = m_impl->shared_state->get_or_create_table(tbl_name);
             if (is_insert) {
@@ -2954,6 +3119,7 @@ nemo::Result<Result> Connection::execute_impl(std::string_view sql, std::span<co
                 m_impl->shared_state->get_or_create_sequence(tbl->autoincrement_seq_name, 1, 1);
             }
         }
+        query_engine::parse_create_table_constraints(sql, *tbl);
         tbl->ensure_layout();
         tbl->schema_version.fetch_add(1, std::memory_order_release);
         m_impl->invalidate_compiled_plans();

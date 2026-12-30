@@ -57,6 +57,14 @@ py::object value_to_py(const nemo::types::Value& v) {
         case nemo::types::TypeID::JSONB: {
             try { return py::str(v.get<nemo::types::Json>().to_string()); } catch (...) { return py::str(v.to_string()); }
         }
+        case nemo::types::TypeID::Bytea: {
+            try {
+                const auto& bytes = v.get<std::vector<std::uint8_t>>();
+                return py::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            } catch (...) {
+                return py::str(v.to_string());
+            }
+        }
         case nemo::types::TypeID::Array: {
             try {
                 py::list l;
@@ -347,8 +355,10 @@ inline PyObject* fast_val_to_py(const nemo::types::Value& v) {
             return PyUnicode_FromStringAndSize(s.data(), s.size());
         }
         case nemo::types::TypeID::Bytea: {
-            std::string s = v.to_string();
-            return PyBytes_FromStringAndSize(s.data(), s.size());
+            const auto& bytes = v.get<std::vector<std::uint8_t>>();
+            return PyBytes_FromStringAndSize(
+                reinterpret_cast<const char*>(bytes.data()),
+                static_cast<Py_ssize_t>(bytes.size()));
         }
         default:
             return value_to_py(v).release().ptr();
@@ -360,6 +370,16 @@ inline PyObject* fast_val_to_py(const nemo::types::Value& v) {
 }
 
 } // anonymous namespace
+
+struct NativeStatusError : std::runtime_error {
+    nemo::Status status;
+    NativeStatusError(nemo::Status s, const std::string& msg)
+        : std::runtime_error(msg), status(s) {}
+};
+
+static void throw_status_error(const std::string& context, nemo::Status status) {
+    throw NativeStatusError(status, context + ": " + std::string(nemo::to_string(status)));
+}
 
 PYBIND11_MODULE(_nemo, m) {
     m.doc() = "Nemo native extension";
@@ -375,6 +395,35 @@ PYBIND11_MODULE(_nemo, m) {
     static py::exception<std::runtime_error> NemoTimeoutError(m, "NemoTimeoutError", NemoDatabaseError.ptr());
     static py::exception<std::runtime_error> NemoCancelledError(m, "NemoCancelledError", NemoDatabaseError.ptr());
     static py::exception<std::runtime_error> NemoRecoveryError(m, "NemoRecoveryError", NemoDatabaseError.ptr());
+
+    py::register_exception_translator([](std::exception_ptr p) {
+        try {
+            if (p) std::rethrow_exception(p);
+        } catch (const NativeStatusError& e) {
+            switch (e.status) {
+                case nemo::Status::AlreadyExists:
+                    PyErr_SetString(NemoIntegrityError.ptr(), e.what());
+                    break;
+                case nemo::Status::NotFound:
+                case nemo::Status::InvalidArgument:
+                case nemo::Status::Unsupported:
+                    PyErr_SetString(NemoProgrammingError.ptr(), e.what());
+                    break;
+                case nemo::Status::TransactionAborted:
+                    PyErr_SetString(NemoTransactionError.ptr(), e.what());
+                    break;
+                case nemo::Status::Timeout:
+                    PyErr_SetString(NemoTimeoutError.ptr(), e.what());
+                    break;
+                case nemo::Status::Busy:
+                    PyErr_SetString(NemoConcurrencyError.ptr(), e.what());
+                    break;
+                default:
+                    PyErr_SetString(NemoDatabaseError.ptr(), e.what());
+                    break;
+            }
+        }
+    });
 
     // Map nemo::api::DatabaseConfig
     py::class_<nemo::DatabaseConfig>(m, "DatabaseConfig")
@@ -716,7 +765,7 @@ PYBIND11_MODULE(_nemo, m) {
                         }
                         py::gil_scoped_release release;
                         auto res = self.execute(sql, values);
-                        if (!res) throw std::runtime_error("Execute failed");
+                        if (!res) throw_status_error("Execute failed", res.error());
                         return std::move(res.value());
                     }
                 } else if (PyList_Check(p_raw)) {
@@ -730,14 +779,14 @@ PYBIND11_MODULE(_nemo, m) {
                         }
                         py::gil_scoped_release release;
                         auto res = self.execute(sql, values);
-                        if (!res) throw std::runtime_error("Execute failed");
+                        if (!res) throw_status_error("Execute failed", res.error());
                         return std::move(res.value());
                     }
                 }
             }
             py::gil_scoped_release release;
             auto res = self.execute(sql);
-            if (!res) throw std::runtime_error("Execute failed");
+            if (!res) throw_status_error("Execute failed", res.error());
             return std::move(res.value());
         }, py::arg("sql"), py::arg("parameters") = py::none(), py::arg("timeout") = 0.0)
         .def("flush", [](Connection& self) {
@@ -923,18 +972,83 @@ PYBIND11_MODULE(_nemo, m) {
             if (!tbl) return py::list();
 
             std::unique_lock<std::shared_mutex> lock(tbl->mutex);
-            std::size_t popped_count = std::min(count, tbl->total_rows.load());
-            if (popped_count == 0) return py::list();
+            std::size_t cur_total = tbl->total_rows.load();
+            if (cur_total == 0 || count == 0) return py::list();
 
-            PyObject* py_list = PyList_New(popped_count);
-            for (std::size_t i = 0; i < popped_count; ++i) {
-                std::size_t row_id = (direction == "lifo") ? (tbl->total_rows - i) : (i + 1);
-                PyObject* t = PyTuple_New(2);
-                PyTuple_SET_ITEM(t, 0, PyLong_FromLongLong(row_id));
-                PyTuple_SET_ITEM(t, 1, PyUnicode_FromString("popped_record"));
-                PyList_SET_ITEM(py_list, i, t);
+            const bool is_lifo = (direction == "lifo");
+            const std::string tbl_low = !tbl->lower_name.empty() ? tbl->lower_name : [&]() {
+                std::string lw;
+                lw.reserve(tbl->name.size());
+                for (char c : tbl->name) lw.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                return lw;
+            }();
+
+            std::vector<std::vector<nemo::types::Value>> popped_rows;
+            if (!tbl->paged_only && !tbl->sample_rows.empty()) {
+                std::vector<std::size_t> live_indices;
+                live_indices.reserve(tbl->sample_rows.size());
+                for (std::size_t ri = 0; ri < tbl->sample_rows.size(); ++ri) {
+                    if (tbl->is_row_visible(ri) && !tbl->sample_rows[ri].empty()) {
+                        live_indices.push_back(ri);
+                    }
+                }
+                const std::size_t take = std::min(count, live_indices.size());
+                popped_rows.reserve(take);
+                if (is_lifo) {
+                    for (std::size_t k = 0; k < take; ++k) {
+                        const std::size_t ri = live_indices[live_indices.size() - 1 - k];
+                        popped_rows.push_back(std::move(tbl->sample_rows[ri]));
+                        conn_impl->shared_state->index_on_delete(tbl_low, ri, popped_rows.back());
+                        (void)nemo::api::state_storage::erase_page_row(*conn_impl->shared_state, *tbl, ri);
+                        if (ri < tbl->row_flags.size()) {
+                            std::atomic_ref<uint8_t>(tbl->row_flags[ri]).fetch_or(0x02, std::memory_order_release);
+                        }
+                        tbl->sample_rows[ri].clear();
+                    }
+                } else {
+                    for (std::size_t k = 0; k < take; ++k) {
+                        const std::size_t ri = live_indices[k];
+                        popped_rows.push_back(std::move(tbl->sample_rows[ri]));
+                        conn_impl->shared_state->index_on_delete(tbl_low, ri, popped_rows.back());
+                        (void)nemo::api::state_storage::erase_page_row(*conn_impl->shared_state, *tbl, ri);
+                        if (ri < tbl->row_flags.size()) {
+                            std::atomic_ref<uint8_t>(tbl->row_flags[ri]).fetch_or(0x02, std::memory_order_release);
+                        }
+                        tbl->sample_rows[ri].clear();
+                    }
+                }
+                tbl->compact();
+                if (!conn_impl->shared_state->indexes.empty()) {
+                    for (auto& [_, idx_ptr] : conn_impl->shared_state->indexes) {
+                        if (idx_ptr && idx_ptr->table_name == tbl_low) {
+                            idx_ptr->rebuild(*tbl);
+                        }
+                    }
+                }
+                conn_impl->shared_state->metadata_dirty.store(true, std::memory_order_release);
+            } else {
+                std::size_t popped_count = std::min(count, cur_total);
+                tbl->total_rows = cur_total - popped_count;
+                PyObject* py_list = PyList_New(static_cast<Py_ssize_t>(popped_count));
+                for (std::size_t i = 0; i < popped_count; ++i) {
+                    std::size_t row_id = is_lifo ? (cur_total - i) : (i + 1);
+                    PyObject* t = PyTuple_New(2);
+                    PyTuple_SET_ITEM(t, 0, PyLong_FromLongLong(static_cast<long long>(row_id)));
+                    PyTuple_SET_ITEM(t, 1, PyUnicode_FromString("popped_record"));
+                    PyList_SET_ITEM(py_list, static_cast<Py_ssize_t>(i), t);
+                }
+                if (tbl->total_rows == 0) {
+                    tbl->sample_rows.clear();
+                    tbl->row_flags.clear();
+                    tbl->storage_record_ids.clear();
+                    tbl->page_ids.clear();
+                    tbl->storage_tail_page = nemo::PageID{};
+                    tbl->storage_root_page = nemo::PageID{};
+                    tbl->paged_only = false;
+                }
+                return py::reinterpret_steal<py::object>(py_list);
             }
-            tbl->total_rows -= popped_count;
+
             if (tbl->total_rows == 0) {
                 tbl->sample_rows.clear();
                 tbl->row_flags.clear();
@@ -945,6 +1059,15 @@ PYBIND11_MODULE(_nemo, m) {
                 tbl->paged_only = false;
             }
 
+            PyObject* py_list = PyList_New(static_cast<Py_ssize_t>(popped_rows.size()));
+            for (std::size_t i = 0; i < popped_rows.size(); ++i) {
+                const auto& r = popped_rows[i];
+                PyObject* t = PyTuple_New(static_cast<Py_ssize_t>(r.size()));
+                for (std::size_t c = 0; c < r.size(); ++c) {
+                    PyTuple_SET_ITEM(t, static_cast<Py_ssize_t>(c), fast_val_to_py(r[c]));
+                }
+                PyList_SET_ITEM(py_list, static_cast<Py_ssize_t>(i), t);
+            }
             return py::reinterpret_steal<py::object>(py_list);
         }, py::arg("table_name"), py::arg("count") = 1, py::arg("direction") = "fifo")
         .def("count", [](Connection& self, const std::string& table_name) -> std::size_t {

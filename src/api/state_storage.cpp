@@ -419,7 +419,7 @@ bool load_state_bytes(
                     table->storage_record_ids.push_back(reader.record_id());
                 }
                 const bool empty_root = (table->storage_root_page.value() == 0 || !table->storage_root_page.is_valid());
-                if ((record_count == 0) != empty_root) return false;
+                if (record_count > 0 && empty_root) return false;
                 table->total_rows = record_count;
             }
         }

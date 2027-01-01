@@ -1065,3 +1065,11 @@ The scalar path compiles and produces correct results on any target.
 - **Quote-Aware `UPDATE SET` Parser (`connection.cpp`)**: Trimmed trailing `;` from `set_clause`, replaced raw `std::getline(..., ',')` with a quote/escape-aware splitter (preserving commas inside JSON, `ARRAY`, `DICT`, and `RANGE` literals), and skipped arithmetic operator splitting on quoted string literals.
 - **CTE `COUNT(*)` Routing & Cache Cleanup (`query_engine.hpp`)**: Added `ql.find("count(")` to `execute_sql_subquery()`'s aggregate route so `WITH ... SELECT COUNT(*) FROM cte` evaluates via `execute_vectorized_aggregates()` instead of returning literal `"*"`, and evicted temporary CTE entries from `s_agg_plan_cache` inside `CteGuard`.
 - **Example Fix (`example/example_3.py`)**: Changed `("c_smallint", "1024")` to `("c_smallint", 1024)` to satisfy strict `SMALLINT` casting once `UPDATE` targeted the real `omni_types_table` table.
+
+---
+
+## v0.2.9 Windows Packaging & Import Diagnostics
+
+- **Import Error Preservation (`python/src/nemo/database.py`)**: Replaced the broad `except ImportError:` fallback with `except ModuleNotFoundError:` (checking `exc.name == f"{__package__}._nemo"`) plus a dedicated `except ImportError:` handler for `DLL load failed` / Application Control errors so the real OS failure and remediation steps are surfaced.
+- **Windows PE `VersionInfo` (`src/python/nemo_version.rc.in`, `CMakeLists.txt`)**: Added a CMake-configured `.rc` resource compiled into `_nemo` on `WIN32`, populating standard PE metadata fields (`FileDescription`, `CompanyName`, `ProductName`, `FileVersion`, `ProductVersion`, `LegalCopyright`, `OriginalFilename`).
+- **Python 3.14 Wheel Coverage (`.github/workflows/release.yml`, `pyproject.toml`)**: Upgraded `cibuildwheel` to `>=3.0.0`, added `cp314-*` to `CIBW_BUILD`, and added Python 3.13 and 3.14 classifiers.

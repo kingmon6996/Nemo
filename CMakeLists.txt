@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(
     Nemo
-    VERSION 0.2.8
+    VERSION 0.2.9
     DESCRIPTION "Nemo: A high-performance embedded relational database engine"
     LANGUAGES CXX
 )
@@ -49,7 +49,17 @@ if(NEMO_BUILD_PYTHON)
         FetchContent_MakeAvailable(pybind11)
     endif()
     
-    pybind11_add_module(_nemo src/python/module.cpp)
+    set(NEMO_PY_SOURCES src/python/module.cpp)
+    if(WIN32)
+        configure_file(
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/python/nemo_version.rc.in"
+            "${CMAKE_CURRENT_BINARY_DIR}/nemo_version.rc"
+            @ONLY
+        )
+        list(APPEND NEMO_PY_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/nemo_version.rc")
+    endif()
+
+    pybind11_add_module(_nemo ${NEMO_PY_SOURCES})
     target_link_libraries(_nemo PRIVATE nemo)
     install(TARGETS _nemo DESTINATION nemo)
 endif()

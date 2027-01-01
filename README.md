@@ -28,6 +28,7 @@ Nemo persists data into a `.nemo/<name>/` folder in your current working directo
   - [4. Sequences & Atomic Range Allocation](#4-sequences--atomic-range-allocation)
   - [5. Atomic FIFO & LIFO Popping](#5-atomic-fifo--lifo-popping)
 - [Comprehensive Documentation Index](#comprehensive-documentation-index)
+- [Release Highlights (v0.2.9)](#release-highlights-v029)
 - [Release Highlights (v0.2.8)](#release-highlights-v028)
 - [Release Highlights (v0.2.7)](#release-highlights-v027)
 - [License](#license)
@@ -166,6 +167,25 @@ Once installed, import the engine as `nemo`:
 import nemo
 ```
 
+#### Windows Application Control / Smart App Control Troubleshooting
+
+If importing `nemo` on Windows raises:
+
+```text
+ImportError: DLL load failed while importing _nemo: An Application Control policy has blocked this file.
+```
+
+Windows Smart App Control, WDAC, or AppLocker is blocking the unsigned native extension (`_nemo*.pyd`). You can:
+
+1. Check **Event Viewer → Applications and Services Logs → Microsoft → Windows → CodeIntegrity → Operational** for the exact blocking policy.
+2. On managed/corporate PCs, ask IT to allowlist `.venv\Lib\site-packages\nemo\_nemo*.pyd`.
+3. On personal machines with MSVC Build Tools and CMake installed, build locally from source instead of loading the downloaded wheel:
+   ```bash
+   pip install --no-binary nemo-py nemo-py
+   ```
+
+> **Note:** On `v0.2.9+`, `nemo` embeds Windows PE `VersionInfo` metadata inside `_nemo*.pyd`, ships prebuilt `cp314` wheels via CI, and preserves the exact OS `ImportError` instead of masking it with `ModuleNotFoundError`.
+
 ---
 
 ## Quick Start
@@ -288,6 +308,17 @@ All technical documentation is organized in the [`docs/`](docs/) directory and r
 - [Logging, Diagnostics & Error Hierarchy](docs/logging.md): Query logging configuration, slow query thresholds, parameter masking, and exception trees.
 - [Nemo Python Examples Suite (63 Standalone Scripts)](example/README.md): Master collection of 63 runnable, self-contained examples covering every operational aspect, datatype, SQL function, RAM/VACUUM tuning, and concurrency pattern.
 - [Benchmark Suite](benchmarks/README.md): Reproducible SQLite comparisons, datatype/API coverage, built-in SQL function timings, and SQL feature benchmarks with generated reports.
+
+---
+
+## Release Highlights (v0.2.9)
+
+`v0.2.9` (January 2, 2027) improves Windows packaging hygiene, CI Python 3.14 wheel coverage, and native extension import diagnostics:
+
+- **Clear Native Import Errors (`database.py`)**: Only falls back to top-level `import _nemo` on a genuine `ModuleNotFoundError`; OS/DLL loading failures (such as Windows Application Control / Smart App Control blocking `_nemo*.pyd`) are preserved with actionable troubleshooting guidance instead of being masked as `ModuleNotFoundError`.
+- **Windows PE `VersionInfo` Resource (`CMakeLists.txt`, `src/python/nemo_version.rc.in`)**: Embeds `CompanyName`, `FileDescription`, `FileVersion`, `InternalName`, `LegalCopyright`, `OriginalFilename`, `ProductName`, and `ProductVersion` into `_nemo*.pyd` on Windows builds.
+- **Python 3.14 CI Wheel Support (`release.yml`, `pyproject.toml`)**: Upgraded `cibuildwheel` requirement to `>=3.0.0`, added `cp314-*` to `CIBW_BUILD`, and added Python `3.13` / `3.14` classifiers so Python 3.14 users share a single prebuilt wheel hash.
+- **Troubleshooting Docs**: Added Windows Application Control / Smart App Control guidance to `README.md`, `docs/connect.md`, and the website `/install` page.
 
 ---
 

@@ -23,8 +23,28 @@ from .logging import db_logger
 
 try:
     from . import _nemo as _native
-except ImportError:
-    import _nemo as _native
+except ModuleNotFoundError as exc:
+    # Only fall back when the package-relative module is genuinely absent.
+    if __package__ and exc.name == f"{__package__}._nemo":
+        import _nemo as _native
+    else:
+        raise
+except ImportError as exc:
+    # Preserve OS/DLL loading failures (e.g., Windows Application Control / Smart App Control)
+    # instead of masking them with a misleading ModuleNotFoundError.
+    msg = str(exc)
+    msg_lower = msg.lower()
+    if "application control" in msg_lower or "dll load failed" in msg_lower:
+        raise ImportError(
+            f"{msg}\n"
+            "Nemo's native extension (_nemo) could not be loaded. On Windows, this is commonly "
+            "caused by Smart App Control, WDAC, or AppLocker blocking an unsigned .pyd file. "
+            "Check Event Viewer (Applications and Services Logs -> Microsoft -> Windows -> "
+            "CodeIntegrity -> Operational) for the blocking policy, ask IT to allowlist the "
+            "file, or build locally from source with "
+            "`pip install --no-binary nemo-py nemo-py` (requires MSVC Build Tools and CMake)."
+        ) from exc
+    raise
 
 # Characters not allowed in a database name
 _FORBIDDEN_NAME_CHARS = set('/\\.:#@!*?<>|"\'')

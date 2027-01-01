@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "nemo-py"
-version = "0.2.8"
+version = "0.2.9"
 authors = [
   { name="Pravanjan Roy" },
 ]
@@ -25,6 +25,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Database :: Database Engines/Servers",
     "Typing :: Typed",
 ]

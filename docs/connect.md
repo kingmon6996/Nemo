@@ -184,6 +184,25 @@ with nemo.connect(
 
 ---
 
+## Windows Application Control / Smart App Control
+
+If importing `nemo` inside a Windows virtual environment raises:
+
+```text
+ImportError: DLL load failed while importing _nemo: An Application Control policy has blocked this file.
+```
+
+Windows Smart App Control, WDAC, or AppLocker is blocking the unsigned native extension (`_nemo*.pyd`). Recommended steps:
+
+1. Open **Event Viewer → Applications and Services Logs → Microsoft → Windows → CodeIntegrity → Operational** to confirm which policy blocked `_nemo*.pyd`.
+2. On managed/corporate machines, ask IT to allowlist `.venv\Lib\site-packages\nemo\_nemo*.pyd`.
+3. On personal machines with MSVC Build Tools and CMake installed, build locally from source:
+   ```bash
+   pip install --no-binary nemo-py nemo-py
+   ```
+
+---
+
 ## Related
 
 - [HOW_IT_WORKS.md](../HOW_IT_WORKS.md) — Architecture deep-dive.
